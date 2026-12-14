@@ -9,15 +9,43 @@ from pathlib import Path
 from .state import State
 from .watcher import Watcher
 
-DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = REPO_ROOT / "data"
+SLUG = "tool-review-watch"
+
+
+def _config_path() -> Path | None:
+    if p := os.getenv("REVIEW_WATCH_CONFIG"):
+        return Path(p)
+    for parent in [REPO_ROOT, *REPO_ROOT.parents]:
+        if (parent / ".workspace.json").exists():
+            store = parent / "config" / "projects" / SLUG / "config"
+            return store / "review-watch.env"
+    return None
+
+
+def _load_config() -> None:
+    path = _config_path()
+    if not path or not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
 def main() -> int:
+    _load_config()
     logging.basicConfig(
         level=os.getenv("REVIEW_WATCH_LOG", "INFO"),
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    org = os.getenv("REVIEW_WATCH_ORG", "DevArtsLab")
+    org = os.getenv("REVIEW_WATCH_ORG")
+    if not org:
+        logging.getLogger("review-watch").error("REVIEW_WATCH_ORG not set")
+        return 1
     default_root = Path(__file__).resolve().parents[3]
     repos_root = Path(os.getenv("REVIEW_WATCH_REPOS_ROOT", str(default_root)))
     poll_s = float(os.getenv("REVIEW_WATCH_POLL_SECONDS", "30"))

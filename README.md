@@ -13,7 +13,6 @@ changes stay local.
   subprocess (one bridge per repo cwd, permission requests auto-allowed)
 - `src/review_watch/` — poller, GitHub GraphQL reads via `gh`, dedupe state
 - `data/` — runtime state and logs (gitignored)
-- `scripts/` — launchd agent plist and installer
 
 ## Requirements
 
@@ -28,17 +27,15 @@ uv sync
 uv run python -m review_watch
 ```
 
-Or install as a launchd agent:
-
-```bash
-scripts/install-agent.sh
-```
+Or run as a launchd agent: add a `launchd/review-watch.plist` template under the workspace scripts repo and run its bootstrap, which renders `~/Library/LaunchAgents/com.<lab>.review-watch.plist`.
 
 ## Configuration
 
+Settings resolve in order: environment variable, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). Override the path with `REVIEW_WATCH_CONFIG`. Falls back to the defaults below.
+
 | Env var | Default | Purpose |
 | --- | --- | --- |
-| `REVIEW_WATCH_ORG` | `DevArtsLab` | Org to scan for open PRs |
+| `REVIEW_WATCH_ORG` | required | Org to scan for open PRs |
 | `REVIEW_WATCH_REPOS_ROOT` | repo's parent dir | Where local checkouts live |
 | `REVIEW_WATCH_POLL_SECONDS` | `30` | Poll interval |
 | `REVIEW_WATCH_AUTO_CLONE` | `1` | Clone missing repos into the root |
