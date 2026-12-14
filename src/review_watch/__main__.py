@@ -51,9 +51,14 @@ def main() -> int:
     poll_s = float(os.getenv("REVIEW_WATCH_POLL_SECONDS", "30"))
     auto_clone = os.getenv("REVIEW_WATCH_AUTO_CLONE", "1") != "0"
     dry_run = os.getenv("REVIEW_WATCH_DRY_RUN", "0") == "1"
+    trusted = os.getenv("REVIEW_WATCH_TRUSTED_AUTHORS", "devin-ai-integration")
+    trusted_logins = frozenset(s.strip() for s in trusted.split(",") if s.strip())
+    permission_mode = os.getenv("REVIEW_WATCH_PERMISSION_MODE", "auto")
 
     state = State(DATA_DIR / "state.json")
-    watcher = Watcher(org, repos_root, state, auto_clone, dry_run)
+    watcher = Watcher(
+        org, repos_root, state, auto_clone, dry_run, trusted_logins, permission_mode
+    )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s
     )

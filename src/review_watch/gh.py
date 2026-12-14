@@ -53,7 +53,7 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
         nodes {
           isResolved
           comments(last: 3) {
-            nodes { databaseId author { login } body }
+            nodes { databaseId author { login } authorAssociation body }
           }
         }
         pageInfo { hasNextPage endCursor }

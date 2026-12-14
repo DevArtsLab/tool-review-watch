@@ -40,6 +40,8 @@ Settings resolve in order: environment variable, then the workspace config store
 | `REVIEW_WATCH_POLL_SECONDS` | `30` | Poll interval |
 | `REVIEW_WATCH_AUTO_CLONE` | `1` | Clone missing repos into the root |
 | `REVIEW_WATCH_LOG` | `INFO` | Log level |
+| `REVIEW_WATCH_TRUSTED_AUTHORS` | `devin-ai-integration` | Comma-separated logins allowed to trigger dispatches, in addition to org members, owners, and collaborators |
+| `REVIEW_WATCH_PERMISSION_MODE` | `auto` | Bridge permission answering: `auto` allows, `readonly` rejects |
 
 A repo without a local checkout is cloned into the root automatically
 (disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped

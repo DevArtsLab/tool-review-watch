@@ -1,4 +1,4 @@
-"""Poll loop: find unhandled bot reviews on open PRs, dispatch to local Devin."""
+"""Poll loop: find unhandled reviews on open PRs, dispatch to local Devin."""
 
 import logging
 import re
@@ -12,18 +12,44 @@ from .state import State
 
 log = logging.getLogger("review-watch")
 
+_BATCH = 15
+_TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
-def _unhandled_review(pr: dict, state: State, pr_key: str) -> dict | None:
-    """Unresolved review threads whose newest comment is not yet dispatched."""
+_HIDDEN = re.compile(r"```.*?```|`[^`\n]*`|<!--.*?-->", re.S)
+
+
+def _comment_text(comment: dict) -> str:
+    body = _HIDDEN.sub(
+        lambda m: "" if m.group(0).startswith("<!--") else m.group(0),
+        comment["body"],
+    )
+    return body.strip()[:300]
+
+
+def _trusted(comment: dict, trusted_logins: frozenset) -> bool:
+    if comment.get("authorAssociation") in _TRUSTED_ASSOCIATIONS:
+        return True
+    return (comment.get("author") or {}).get("login") in trusted_logins
+
+
+def _unhandled_review(
+    pr: dict, state: State, pr_key: str, trusted_logins: frozenset
+) -> dict | None:
+    """First batch of trusted, undispatched comments on unresolved threads."""
     unresolved = [t for t in pr["reviewThreads"]["nodes"] if not t["isResolved"]]
     if not unresolved:
         return None
-    marker = max(
-        c["databaseId"] for t in unresolved for c in t["comments"]["nodes"]
-    )
-    if state.handled(pr_key, marker):
+    comments = [
+        c
+        for t in unresolved
+        for c in t["comments"]["nodes"]
+        if _trusted(c, trusted_logins)
+        and _comment_text(c)
+        and not state.handled(pr_key, c["databaseId"])
+    ][:_BATCH]
+    if not comments:
         return None
-    return {"marker": marker, "threads": unresolved}
+    return {"comments": comments}
 
 
 def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
@@ -41,17 +67,8 @@ def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
     return path
 
 
-_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
-
-
-def _instruction(repo: str, number: int, branch: str, threads: list) -> str:
-    comments = []
-    for t in threads:
-        for c in t["comments"]["nodes"]:
-            body = _HTML_COMMENT.sub("", c["body"]).strip()[:300]
-            if body:
-                comments.append(f"- {body}")
-    listing = "\n".join(comments[:15])
+def _instruction(repo: str, number: int, branch: str, comments: list) -> str:
+    listing = "\n".join(f"- {_comment_text(c)}" for c in comments)
     return (
         f"Resolve every unresolved review comment on "
         f"pull request #{number} in {repo}. "
@@ -72,12 +89,16 @@ class Watcher:
         state: State,
         auto_clone: bool = True,
         dry_run: bool = False,
+        trusted_logins: frozenset = frozenset(),
+        permission_mode: str = "auto",
     ):
         self.org = org
         self.repos_root = repos_root
         self.state = state
         self.auto_clone = auto_clone
         self.dry_run = dry_run
+        self.trusted_logins = trusted_logins
+        self.permission_mode = permission_mode
         self._bridges: dict[str, AcpBridge] = {}
 
     def _bridge(self, cwd: Path) -> AcpBridge:
@@ -85,7 +106,7 @@ class Watcher:
         bridge = self._bridges.get(key)
         if bridge and bridge.alive:
             return bridge
-        bridge = AcpBridge(key)
+        bridge = AcpBridge(key, permission_mode=self.permission_mode)
         cached = self.state.session_id(key)
         try:
             if cached:
@@ -108,30 +129,31 @@ class Watcher:
             except Exception as e:
                 log.warning("review state failed for %s: %s", key, e)
                 continue
-            hit = _unhandled_review(detail, self.state, key)
+            hit = _unhandled_review(detail, self.state, key, self.trusted_logins)
             if not hit:
                 continue
-            marker = hit["marker"]
+            comments = hit["comments"]
             cwd = _clone_path(repo, self.repos_root, self.auto_clone)
             if not cwd:
                 log.warning("no local checkout for %s, skipping %s", repo, key)
                 continue
             instruction = _instruction(
-                repo, pr["number"], detail["headRefName"], hit["threads"]
+                repo, pr["number"], detail["headRefName"], comments
             )
             if self.dry_run:
                 log.info(
-                    "dry-run %s (%d threads)", key, len(hit["threads"])
+                    "dry-run %s (%d comments)", key, len(comments)
                 )
                 continue
-            log.info("dispatching %s (%d threads)", key, len(hit["threads"]))
+            log.info("dispatching %s (%d comments)", key, len(comments))
             try:
                 reply = self._bridge(cwd).prompt(instruction)
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
                 continue
-            self.state.mark(key, marker)
+            for c in comments:
+                self.state.mark(key, c["databaseId"])
             dispatched += 1
         return dispatched
 

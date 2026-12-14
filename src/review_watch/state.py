@@ -14,7 +14,7 @@ class State:
 
     def mark(self, pr_key: str, review_id: int) -> None:
         entry = self.data.setdefault(pr_key, {"handled": []})
-        entry["handled"] = (entry["handled"] + [review_id])[-50:]
+        entry["handled"] = (entry["handled"] + [review_id])[-500:]
         self.save()
 
     def session_id(self, cwd: str) -> str | None:
