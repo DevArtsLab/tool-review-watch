@@ -1,0 +1,21 @@
+# Changes here will be overwritten by copier.
+_commit: dc74972
+_src_path: gh:DevArtsLab/project-blueprint
+contact_email: contact@devartslab.com
+foundation_repo: foundation
+github_org: DevArtsLab
+has_db: false
+has_docs: false
+has_media: false
+has_python: false
+has_web: false
+has_worker: false
+license_holder: DevArts Lab
+one_line_description: One-line description.
+org_domain: devartslab.com
+org_name: DevArts Lab
+secrets: []
+security_email: security@devartslab.com
+slug: tool-review-watch
+tracker: Linear
+

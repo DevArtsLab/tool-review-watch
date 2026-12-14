@@ -1,0 +1,13 @@
+# Required env keys - values resolve per D14.
+# None required by this project.
+
+# Optional: point to a KEY=VALUE config file.
+# Default lookup walks up to .workspace.json, then reads
+# config/projects/tool-review-watch/config/review-watch.env.
+REVIEW_WATCH_CONFIG=
+# Config keys (all optional except REVIEW_WATCH_ORG):
+# REVIEW_WATCH_ORG=
+# REVIEW_WATCH_REPOS_ROOT=
+# REVIEW_WATCH_POLL_SECONDS=
+# REVIEW_WATCH_AUTO_CLONE=
+# REVIEW_WATCH_LOG=

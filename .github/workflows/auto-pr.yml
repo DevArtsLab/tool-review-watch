@@ -1,0 +1,16 @@
+name: Auto PR
+on:
+  push:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: auto-pr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  auto-pr:
+    if: github.event.deleted != true
+    uses: DevArtsLab/devartslab/.github/workflows/auto-pr-reusable.yml@main
