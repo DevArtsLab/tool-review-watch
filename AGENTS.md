@@ -1,6 +1,6 @@
 # Agent Guide
 
-tool-review-watch - Polls org PRs for unresolved review comments (any author) and hands fixes to a local `devin acp` bridge per repo. Code changes stay local.
+tool-review-watch - Polls org PRs for unresolved review comments and hands fixes to a local `devin acp` bridge per repo. Code changes stay local.
 
 ## Verification
 

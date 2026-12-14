@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "review-watch"
 version = "0.1.0"
-description = "Watch org PRs for unresolved Devin Review comments and hand fixes to local Devin"
+description = "Watch org PRs for unresolved review comments and hand fixes to local Devin"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

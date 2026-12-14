@@ -2,7 +2,7 @@
 
 Local watcher that closes the loop on PR review comments. It polls every
 open PR in the org; when unresolved review threads it has not handled exist,
-regardless of author, it hands the fix to a local `devin acp` session rooted
+it hands the fix to a local `devin acp` session rooted
 at that repo's checkout. Local Devin checks out the PR's head branch, fixes,
 and pushes back to the same branch; reviewers then re-review. All code
 changes stay local.
