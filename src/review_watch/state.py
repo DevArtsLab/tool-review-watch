@@ -17,19 +17,25 @@ class State:
         entry["handled"].append(review_id)
         self.save()
 
-    def migrate(self, permission_mode: str) -> None:
-        legacy = [k for k in self.data if k != "sessions" and "@" not in k]
-        for key in legacy:
-            self.data[f"{key}@{permission_mode}"] = self.data.pop(key)
-        if legacy:
+    def migrate(self, legacy_mode: str | None) -> None:
+        if not legacy_mode:
+            return
+        moved = False
+        for key in [k for k in self.data if k != "sessions" and "@" not in k]:
+            dest = self.data.setdefault(f"{key}@{legacy_mode}", {"handled": []})
+            known = set(dest["handled"])
+            dest["handled"] += [
+                i for i in self.data.pop(key)["handled"] if i not in known
+            ]
+            moved = True
+        if moved:
             self.save()
 
-    def prune(self, active_keys: set[str]) -> None:
-        dead = [
-            k
-            for k in self.data
-            if k != "sessions" and k.rsplit("@", 1)[0] not in active_keys
-        ]
+    def pr_keys(self) -> list[str]:
+        return [k for k in self.data if k != "sessions"]
+
+    def retire(self, keys: set[str]) -> None:
+        dead = [k for k in keys if k in self.data]
         for key in dead:
             del self.data[key]
         if dead:

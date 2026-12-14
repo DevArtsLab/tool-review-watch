@@ -104,5 +104,21 @@ def thread_comments(thread_id: str, before: str | None) -> dict:
     return _graphql(_THREAD_COMMENTS, thread=thread_id, cursor=before)["node"]["comments"]
 
 
+_PR_STATE = """
+query($owner: String!, $name: String!, $pr: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) { state }
+  }
+}
+"""
+
+
+def pr_state(repo: str, number: int) -> str:
+    owner, name = repo.split("/", 1)
+    return _graphql(_PR_STATE, owner=owner, name=name, pr=number)["repository"][
+        "pullRequest"
+    ]["state"]
+
+
 def clone_repo(repo: str, dest: str) -> None:
     subprocess.run(["gh", "repo", "clone", repo, dest], check=True)

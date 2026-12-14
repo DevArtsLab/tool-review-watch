@@ -42,6 +42,7 @@ Settings resolve in order: environment variable, then the workspace config store
 | `REVIEW_WATCH_LOG` | `INFO` | Log level |
 | `REVIEW_WATCH_TRUSTED_AUTHORS` | `devin-ai-integration` | Comma-separated logins allowed to trigger dispatches, in addition to org members, owners, and collaborators |
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto` | Bridge permission answering: `auto` allows, `readonly` rejects |
+| `REVIEW_WATCH_LEGACY_MODE` | unset | Mode to attribute pre-mode dedupe records to; unset keeps them unused |
 
 A repo without a local checkout is cloned into the root automatically
 (disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped

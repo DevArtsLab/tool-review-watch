@@ -64,8 +64,17 @@ def main() -> int:
         )
         return 1
 
+    legacy_mode = os.getenv("REVIEW_WATCH_LEGACY_MODE")
+    if legacy_mode and legacy_mode not in AcpBridge.PERMISSION_MODES:
+        logging.getLogger("review-watch").error(
+            "REVIEW_WATCH_LEGACY_MODE must be one of %s, got %r",
+            "/".join(AcpBridge.PERMISSION_MODES),
+            legacy_mode,
+        )
+        return 1
+
     state = State(DATA_DIR / "state.json")
-    state.migrate(permission_mode)
+    state.migrate(legacy_mode)
     watcher = Watcher(
         org, repos_root, state, auto_clone, dry_run, trusted_logins, permission_mode
     )

@@ -165,11 +165,12 @@ class _Bridge:
         pass
 
 
-def _fake_watcher(tmp_path, monkeypatch, mode):
-    monkeypatch.setattr(
-        gh, "open_prs",
-        lambda org: [{"number": 1, "repository": {"nameWithOwner": "a/b"}}],
-    )
+def _open_pr(repo, number):
+    return {"number": number, "repository": {"nameWithOwner": repo}}
+
+
+def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
+    monkeypatch.setattr(gh, "open_prs", lambda o: prs if prs is not None else [])
     monkeypatch.setattr(
         gh, "pr_review_state",
         lambda repo, n: {
@@ -180,7 +181,7 @@ def _fake_watcher(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(watcher, "_clone_path", lambda repo, root, auto: tmp_path)
     monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
     return watcher.Watcher(
-        "org", tmp_path, _state(tmp_path), trusted_logins=TRUSTED,
+        org, tmp_path, _state(tmp_path), trusted_logins=TRUSTED,
         permission_mode=mode,
     )
 
@@ -188,7 +189,8 @@ def _fake_watcher(tmp_path, monkeypatch, mode):
 def test_readonly_marks_do_not_block_auto(tmp_path, monkeypatch):
     _Bridge.prompts = []
     state = _state(tmp_path)
-    assert _fake_watcher(tmp_path, monkeypatch, "readonly").poll_once() == 1
+    prs = [_open_pr("a/b", 1)]
+    assert _fake_watcher(tmp_path, monkeypatch, "readonly", prs).poll_once() == 1
 
     auto = watcher.Watcher(
         "org", tmp_path, state, trusted_logins=TRUSTED, permission_mode="auto"
@@ -200,3 +202,39 @@ def test_readonly_marks_do_not_block_auto(tmp_path, monkeypatch):
         "org", tmp_path, state, trusted_logins=TRUSTED, permission_mode="auto"
     )
     assert again.poll_once() == 0
+
+
+def test_closed_then_reopened_pr_keeps_history(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    seed = _state(tmp_path)
+    seed.mark("o/b#1@auto", 7)
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "CLOSED")
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs=[], org="o")
+    assert w.poll_once() == 0
+    assert w.state.handled("o/b#1@auto", 7)
+
+    monkeypatch.setattr(gh, "open_prs", lambda org: [_open_pr("o/b", 1)])
+    assert w.poll_once() == 0
+    assert not _Bridge.prompts
+
+
+def test_merged_pr_record_retired(tmp_path, monkeypatch):
+    seed = _state(tmp_path)
+    seed.mark("o/b#1@auto", 7)
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "MERGED")
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs=[], org="o")
+    w.poll_once()
+    assert not w.state.handled("o/b#1@auto", 7)
+
+
+def test_other_org_records_untouched(tmp_path, monkeypatch):
+    seed = _state(tmp_path)
+    seed.mark("x/b#1@auto", 7)
+    calls = []
+    monkeypatch.setattr(
+        gh, "pr_state", lambda repo, n: calls.append(repo) or "MERGED"
+    )
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs=[], org="o")
+    w.poll_once()
+    assert w.state.handled("x/b#1@auto", 7)
+    assert calls == []

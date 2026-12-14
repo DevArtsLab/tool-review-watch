@@ -15,6 +15,24 @@ def test_migrates_legacy_keys_to_mode(tmp_path):
     assert state.session_id("/x") == "s"
 
 
+def test_migrate_merges_into_existing_record(tmp_path):
+    state = _state(tmp_path)
+    state.mark("a/b#1", 42)
+    state.mark("a/b#1@auto", 43)
+    state.migrate("auto")
+    assert state.handled("a/b#1@auto", 42)
+    assert state.handled("a/b#1@auto", 43)
+    assert "a/b#1" not in state.data
+
+
+def test_unknown_legacy_records_do_not_block(tmp_path):
+    state = _state(tmp_path)
+    state.mark("a/b#1", 42)
+    state.migrate(None)
+    assert "a/b#1" in state.data
+    assert not state.handled("a/b#1@auto", 42)
+
+
 def test_readonly_migration_keeps_auto_eligible(tmp_path):
     state = _state(tmp_path)
     state.mark("a/b#1", 42)
@@ -23,12 +41,19 @@ def test_readonly_migration_keeps_auto_eligible(tmp_path):
     assert not state.handled("a/b#1@auto", 42)
 
 
-def test_prune_retires_closed_pr_records(tmp_path):
+def test_retire_removes_records(tmp_path):
     state = _state(tmp_path)
     state.mark("a/b#1@auto", 1)
     state.mark("a/b#2@auto", 2)
     state.set_session_id("/x", "s")
-    state.prune({"a/b#1"})
+    state.retire({"a/b#2@auto"})
     assert state.handled("a/b#1@auto", 1)
     assert not state.handled("a/b#2@auto", 2)
     assert state.session_id("/x") == "s"
+
+
+def test_pr_keys_excludes_sessions(tmp_path):
+    state = _state(tmp_path)
+    state.mark("a/b#1@auto", 1)
+    state.set_session_id("/x", "s")
+    assert state.pr_keys() == ["a/b#1@auto"]

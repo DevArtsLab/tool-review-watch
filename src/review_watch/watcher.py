@@ -173,8 +173,24 @@ class Watcher:
             for c in comments:
                 self.state.mark(dedupe_key, c["databaseId"])
             dispatched += 1
-        self.state.prune(active)
+        self.state.retire(self._retired(active))
         return dispatched
+
+    def _retired(self, active: set[str]) -> set[str]:
+        retired: set[str] = set()
+        for key in self.state.pr_keys():
+            base = key.rsplit("@", 1)[0]
+            repo, _, num = base.partition("#")
+            if base in active or repo.split("/", 1)[0] != self.org:
+                continue
+            try:
+                merged = gh.pr_state(repo, int(num)) == "MERGED"
+            except Exception as e:
+                log.warning("state check failed for %s: %s", key, e)
+                continue
+            if merged:
+                retired.add(key)
+        return retired
 
     def close(self) -> None:
         for bridge in self._bridges.values():
