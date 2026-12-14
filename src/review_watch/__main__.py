@@ -21,12 +21,11 @@ def main() -> int:
     default_root = Path(__file__).resolve().parents[3]
     repos_root = Path(os.getenv("REVIEW_WATCH_REPOS_ROOT", str(default_root)))
     poll_s = float(os.getenv("REVIEW_WATCH_POLL_SECONDS", "30"))
-    bot = os.getenv("REVIEW_WATCH_BOT", "devin-ai-integration[bot]")
     auto_clone = os.getenv("REVIEW_WATCH_AUTO_CLONE", "1") != "0"
     dry_run = os.getenv("REVIEW_WATCH_DRY_RUN", "0") == "1"
 
     state = State(DATA_DIR / "state.json")
-    watcher = Watcher(org, repos_root, state, bot, auto_clone, dry_run)
+    watcher = Watcher(org, repos_root, state, auto_clone, dry_run)
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s
     )

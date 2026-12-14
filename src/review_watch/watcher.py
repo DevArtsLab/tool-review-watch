@@ -12,24 +12,17 @@ from .state import State
 log = logging.getLogger("review-watch")
 
 
-def _unhandled_review(pr: dict, bot: str, state: State, pr_key: str) -> dict | None:
-    """Newest non-approved bot review with unresolved threads, not yet dispatched."""
-    bot_name = bot.removesuffix("[bot]")
-    reviews = [
-        r
-        for r in pr["reviews"]["nodes"]
-        if r["author"]["login"].removesuffix("[bot]") == bot_name
-        and r["state"] != "APPROVED"
-    ]
-    if not reviews:
-        return None
-    latest = reviews[-1]
-    if state.handled(pr_key, latest["databaseId"]):
-        return None
+def _unhandled_review(pr: dict, state: State, pr_key: str) -> dict | None:
+    """Unresolved review threads whose newest comment is not yet dispatched."""
     unresolved = [t for t in pr["reviewThreads"]["nodes"] if not t["isResolved"]]
     if not unresolved:
         return None
-    return {"review": latest, "threads": unresolved}
+    marker = max(
+        c["databaseId"] for t in unresolved for c in t["comments"]["nodes"]
+    )
+    if state.handled(pr_key, marker):
+        return None
+    return {"marker": marker, "threads": unresolved}
 
 
 def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
@@ -47,7 +40,7 @@ def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
     return path
 
 
-def _instruction(repo: str, number: int, branch: str, review_id: int, threads: list) -> str:
+def _instruction(repo: str, number: int, branch: str, threads: list) -> str:
     comments = []
     for t in threads:
         for c in t["comments"]["nodes"]:
@@ -56,8 +49,8 @@ def _instruction(repo: str, number: int, branch: str, review_id: int, threads: l
                 comments.append(f"- {body}")
     listing = "\n".join(comments[:15])
     return (
-        f"Resolve every unresolved review comment from devin-ai-integration on "
-        f"pull request #{number} in {repo} (review {review_id}). "
+        f"Resolve every unresolved review comment on "
+        f"pull request #{number} in {repo}. "
         f"Check out head branch {branch}, apply the fixes, run the repo's checks, "
         f"commit and push to {branch}. Do not open a new pull request.\n\n"
         f"Unresolved comments:\n{listing}"
@@ -70,14 +63,12 @@ class Watcher:
         org: str,
         repos_root: Path,
         state: State,
-        bot: str,
         auto_clone: bool = True,
         dry_run: bool = False,
     ):
         self.org = org
         self.repos_root = repos_root
         self.state = state
-        self.bot = bot
         self.auto_clone = auto_clone
         self.dry_run = dry_run
         self._bridges: dict[str, AcpBridge] = {}
@@ -110,30 +101,30 @@ class Watcher:
             except Exception as e:
                 log.warning("review state failed for %s: %s", key, e)
                 continue
-            hit = _unhandled_review(detail, self.bot, self.state, key)
+            hit = _unhandled_review(detail, self.state, key)
             if not hit:
                 continue
-            review_id = hit["review"]["databaseId"]
+            marker = hit["marker"]
             cwd = _clone_path(repo, self.repos_root, self.auto_clone)
             if not cwd:
                 log.warning("no local checkout for %s, skipping %s", repo, key)
                 continue
             instruction = _instruction(
-                repo, pr["number"], detail["headRefName"], review_id, hit["threads"]
+                repo, pr["number"], detail["headRefName"], hit["threads"]
             )
             if self.dry_run:
                 log.info(
-                    "dry-run %s (review %s, %d threads)", key, review_id, len(hit["threads"])
+                    "dry-run %s (%d threads)", key, len(hit["threads"])
                 )
                 continue
-            log.info("dispatching %s (review %s, %d threads)", key, review_id, len(hit["threads"]))
+            log.info("dispatching %s (%d threads)", key, len(hit["threads"]))
             try:
                 reply = self._bridge(cwd).prompt(instruction)
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
                 continue
-            self.state.mark(key, review_id)
+            self.state.mark(key, marker)
             dispatched += 1
         return dispatched
 

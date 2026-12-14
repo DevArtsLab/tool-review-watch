@@ -49,14 +49,11 @@ query($owner: String!, $name: String!, $pr: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
       headRefName
-      reviews(last: 20) {
-        nodes { databaseId state author { login } }
-      }
       reviewThreads(first: 100) {
         nodes {
           isResolved
-          comments(first: 3) {
-            nodes { author { login } body }
+          comments(last: 3) {
+            nodes { databaseId author { login } body }
           }
         }
       }
