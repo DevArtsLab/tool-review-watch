@@ -45,17 +45,18 @@ def open_prs(org: str) -> list[dict]:
 
 
 _PR_REVIEW = """
-query($owner: String!, $name: String!, $pr: Int!) {
+query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
       headRefName
-      reviewThreads(first: 100) {
+      reviewThreads(first: 100, after: $cursor) {
         nodes {
           isResolved
           comments(last: 3) {
             nodes { databaseId author { login } body }
           }
         }
+        pageInfo { hasNextPage endCursor }
       }
     }
   }
@@ -65,7 +66,20 @@ query($owner: String!, $name: String!, $pr: Int!) {
 
 def pr_review_state(repo: str, number: int) -> dict:
     owner, name = repo.split("/", 1)
-    return _graphql(_PR_REVIEW, owner=owner, name=name, pr=number)["repository"]["pullRequest"]
+    pr: dict = {}
+    threads: list[dict] = []
+    cursor = None
+    while True:
+        pr = _graphql(
+            _PR_REVIEW, owner=owner, name=name, pr=number, cursor=cursor or ""
+        )["repository"]["pullRequest"]
+        conn = pr["reviewThreads"]
+        threads.extend(conn["nodes"])
+        if not conn["pageInfo"]["hasNextPage"]:
+            break
+        cursor = conn["pageInfo"]["endCursor"]
+    pr["reviewThreads"] = {"nodes": threads}
+    return pr
 
 
 def clone_repo(repo: str, dest: str) -> None:
