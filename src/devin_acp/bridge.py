@@ -27,7 +27,11 @@ def _devin_bin() -> str:
 
 
 class AcpBridge:
+    PERMISSION_MODES = ("auto", "readonly")
+
     def __init__(self, cwd: str, permission_mode: str = "auto", client_name: str = "review-watch"):
+        if permission_mode not in self.PERMISSION_MODES:
+            raise ValueError(f"unknown permission_mode: {permission_mode!r}")
         self.cwd = cwd
         self.proc = subprocess.Popen(
             [_devin_bin(), "acp"],

@@ -32,24 +32,37 @@ def _trusted(comment: dict, trusted_logins: frozenset) -> bool:
     return (comment.get("author") or {}).get("login") in trusted_logins
 
 
+def _eligible(
+    comment: dict, state: State, pr_key: str, trusted_logins: frozenset
+) -> bool:
+    return (
+        _trusted(comment, trusted_logins)
+        and bool(_comment_text(comment))
+        and not state.handled(pr_key, comment["databaseId"])
+    )
+
+
 def _unhandled_review(
     pr: dict, state: State, pr_key: str, trusted_logins: frozenset
 ) -> dict | None:
     """First batch of trusted, undispatched comments on unresolved threads."""
-    unresolved = [t for t in pr["reviewThreads"]["nodes"] if not t["isResolved"]]
-    if not unresolved:
-        return None
-    comments = [
-        c
-        for t in unresolved
-        for c in t["comments"]["nodes"]
-        if _trusted(c, trusted_logins)
-        and _comment_text(c)
-        and not state.handled(pr_key, c["databaseId"])
-    ][:_BATCH]
+    comments = []
+    for t in pr["reviewThreads"]["nodes"]:
+        if t["isResolved"]:
+            continue
+        page = t["comments"]
+        found = [
+            c for c in page["nodes"] if _eligible(c, state, pr_key, trusted_logins)
+        ]
+        while not found and page["pageInfo"]["hasPreviousPage"]:
+            page = gh.thread_comments(t["id"], page["pageInfo"]["startCursor"])
+            found = [
+                c for c in page["nodes"] if _eligible(c, state, pr_key, trusted_logins)
+            ]
+        comments.extend(found)
     if not comments:
         return None
-    return {"comments": comments}
+    return {"comments": comments[:_BATCH]}
 
 
 def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
@@ -124,12 +137,15 @@ class Watcher:
         for pr in gh.open_prs(self.org):
             repo = pr["repository"]["nameWithOwner"]
             key = f"{repo}#{pr['number']}"
+            dedupe_key = f"{key}@{self.permission_mode}"
             try:
                 detail = gh.pr_review_state(repo, pr["number"])
             except Exception as e:
                 log.warning("review state failed for %s: %s", key, e)
                 continue
-            hit = _unhandled_review(detail, self.state, key, self.trusted_logins)
+            hit = _unhandled_review(
+                detail, self.state, dedupe_key, self.trusted_logins
+            )
             if not hit:
                 continue
             comments = hit["comments"]
@@ -153,7 +169,7 @@ class Watcher:
                 log.error("%s dispatch failed: %s", key, e)
                 continue
             for c in comments:
-                self.state.mark(key, c["databaseId"])
+                self.state.mark(dedupe_key, c["databaseId"])
             dispatched += 1
         return dispatched
 

@@ -6,6 +6,8 @@ import sys
 import time
 from pathlib import Path
 
+from devin_acp import AcpBridge
+
 from .state import State
 from .watcher import Watcher
 
@@ -54,6 +56,13 @@ def main() -> int:
     trusted = os.getenv("REVIEW_WATCH_TRUSTED_AUTHORS", "devin-ai-integration")
     trusted_logins = frozenset(s.strip() for s in trusted.split(",") if s.strip())
     permission_mode = os.getenv("REVIEW_WATCH_PERMISSION_MODE", "auto")
+    if permission_mode not in AcpBridge.PERMISSION_MODES:
+        logging.getLogger("review-watch").error(
+            "REVIEW_WATCH_PERMISSION_MODE must be one of %s, got %r",
+            "/".join(AcpBridge.PERMISSION_MODES),
+            permission_mode,
+        )
+        return 1
 
     state = State(DATA_DIR / "state.json")
     watcher = Watcher(

@@ -7,6 +7,8 @@ import subprocess
 def _graphql(query: str, **variables) -> dict:
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
     for key, value in variables.items():
+        if value is None:
+            continue
         flag = "-F" if isinstance(value, int) else "-f"
         args += [flag, f"{key}={value}"]
     out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
@@ -51,9 +53,11 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
       headRefName
       reviewThreads(first: 100, after: $cursor) {
         nodes {
+          id
           isResolved
           comments(last: 3) {
             nodes { databaseId author { login } authorAssociation body }
+            pageInfo { hasPreviousPage startCursor }
           }
         }
         pageInfo { hasNextPage endCursor }
@@ -80,6 +84,24 @@ def pr_review_state(repo: str, number: int) -> dict:
         cursor = conn["pageInfo"]["endCursor"]
     pr["reviewThreads"] = {"nodes": threads}
     return pr
+
+
+_THREAD_COMMENTS = """
+query($thread: ID!, $cursor: String) {
+  node(id: $thread) {
+    ... on PullRequestReviewThread {
+      comments(last: 100, before: $cursor) {
+        nodes { databaseId author { login } authorAssociation body }
+        pageInfo { hasPreviousPage startCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def thread_comments(thread_id: str, before: str | None) -> dict:
+    return _graphql(_THREAD_COMMENTS, thread=thread_id, cursor=before)["node"]["comments"]
 
 
 def clone_repo(repo: str, dest: str) -> None:

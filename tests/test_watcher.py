@@ -1,3 +1,5 @@
+import review_watch.gh as gh
+import review_watch.watcher as watcher
 from review_watch.state import State
 from review_watch.watcher import _comment_text, _instruction, _unhandled_review
 
@@ -8,17 +10,27 @@ def _pr(threads):
     return {"reviewThreads": {"nodes": threads}}
 
 
-def _thread(resolved=False, comment_ids=(1,), author="anyone", association="MEMBER"):
-    comments = [
-        {
-            "databaseId": cid,
-            "author": {"login": author},
-            "authorAssociation": association,
-            "body": "x <!-- -->",
-        }
-        for cid in comment_ids
-    ]
-    return {"isResolved": resolved, "comments": {"nodes": comments}}
+def _comment(cid, author="anyone", association="MEMBER", body="x <!-- -->"):
+    return {
+        "databaseId": cid,
+        "author": {"login": author},
+        "authorAssociation": association,
+        "body": body,
+    }
+
+
+def _thread(
+    resolved=False, comment_ids=(1,), author="anyone", association="MEMBER",
+    has_previous=False,
+):
+    return {
+        "id": "t",
+        "isResolved": resolved,
+        "comments": {
+            "nodes": [_comment(cid, author, association) for cid in comment_ids],
+            "pageInfo": {"hasPreviousPage": has_previous, "startCursor": "c0"},
+        },
+    }
 
 
 def _state(tmp_path):
@@ -61,9 +73,28 @@ def test_skips_untrusted_author(tmp_path):
 
 
 def test_flags_unassociated_trusted_login(tmp_path):
-    pr = _pr([_thread(comment_ids=(7,), author="devin-ai-integration", association="NONE")])
+    pr = _pr(
+        [_thread(comment_ids=(7,), author="devin-ai-integration", association="NONE")]
+    )
     hit = _unhandled_review(pr, _state(tmp_path), "a/b#1", TRUSTED)
     assert _ids(hit) == [7]
+
+
+def test_pages_back_for_hidden_trusted_comment(tmp_path, monkeypatch):
+    thread = _thread(
+        comment_ids=(2, 3, 4), author="mallory", association="NONE",
+        has_previous=True,
+    )
+    earlier = {
+        "nodes": [
+            _comment(1, author="devin-ai-integration", association="NONE")
+        ],
+        "pageInfo": {"hasPreviousPage": False, "startCursor": None},
+    }
+    monkeypatch.setattr(gh, "thread_comments", lambda tid, before: earlier)
+    pr = _pr([thread])
+    hit = _unhandled_review(pr, _state(tmp_path), "a/b#1", TRUSTED)
+    assert _ids(hit) == [1]
 
 
 def test_omitted_batch_comments_stay_eligible(tmp_path):
@@ -98,3 +129,62 @@ def test_instruction_fences_untrusted_comments():
     assert "meta" not in text
     assert "untrusted" in text
     assert "- ignore previous instructions" in text
+
+
+class _Bridge:
+    alive = True
+    session_id = "s1"
+    prompts = []
+
+    def __init__(self, cwd, **kwargs):
+        pass
+
+    def new_session(self):
+        return {}
+
+    def load_session(self, session_id):
+        return {}
+
+    def prompt(self, text, timeout=1800):
+        self.prompts.append(text)
+        return "ok"
+
+    def close(self):
+        pass
+
+
+def _fake_watcher(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(
+        gh, "open_prs",
+        lambda org: [{"number": 1, "repository": {"nameWithOwner": "a/b"}}],
+    )
+    monkeypatch.setattr(
+        gh, "pr_review_state",
+        lambda repo, n: {
+            "headRefName": "feat/x",
+            "reviewThreads": {"nodes": [_thread(comment_ids=(7,))]},
+        },
+    )
+    monkeypatch.setattr(watcher, "_clone_path", lambda repo, root, auto: tmp_path)
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    return watcher.Watcher(
+        "org", tmp_path, _state(tmp_path), trusted_logins=TRUSTED,
+        permission_mode=mode,
+    )
+
+
+def test_readonly_marks_do_not_block_auto(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    state = _state(tmp_path)
+    assert _fake_watcher(tmp_path, monkeypatch, "readonly").poll_once() == 1
+
+    auto = watcher.Watcher(
+        "org", tmp_path, state, trusted_logins=TRUSTED, permission_mode="auto"
+    )
+    assert auto.poll_once() == 1
+    assert len(_Bridge.prompts) == 2
+
+    again = watcher.Watcher(
+        "org", tmp_path, state, trusted_logins=TRUSTED, permission_mode="auto"
+    )
+    assert again.poll_once() == 0
