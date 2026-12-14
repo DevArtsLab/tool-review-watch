@@ -108,6 +108,18 @@ def test_omitted_batch_comments_stay_eligible(tmp_path):
     assert _ids(hit) == [16]
 
 
+def test_large_review_eventually_drains(tmp_path):
+    state = _state(tmp_path)
+    pr = _pr([_thread(comment_ids=(i,)) for i in range(1, 601)])
+    seen = []
+    while hit := _unhandled_review(pr, state, "a/b#1", TRUSTED):
+        ids = _ids(hit)
+        seen.extend(ids)
+        for cid in ids:
+            state.mark("a/b#1", cid)
+    assert sorted(set(seen)) == list(range(1, 601))
+
+
 def test_comment_text_preserves_code_spans():
     body = "<!-- meta -->\nemits `<!-- old -->` instead of:\n\n```\n<!-- new -->\n```"
     text = _comment_text({"body": body})

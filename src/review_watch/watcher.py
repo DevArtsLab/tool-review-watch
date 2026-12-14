@@ -134,9 +134,11 @@ class Watcher:
 
     def poll_once(self) -> int:
         dispatched = 0
+        active: set[str] = set()
         for pr in gh.open_prs(self.org):
             repo = pr["repository"]["nameWithOwner"]
             key = f"{repo}#{pr['number']}"
+            active.add(key)
             dedupe_key = f"{key}@{self.permission_mode}"
             try:
                 detail = gh.pr_review_state(repo, pr["number"])
@@ -171,6 +173,7 @@ class Watcher:
             for c in comments:
                 self.state.mark(dedupe_key, c["databaseId"])
             dispatched += 1
+        self.state.prune(active)
         return dispatched
 
     def close(self) -> None:

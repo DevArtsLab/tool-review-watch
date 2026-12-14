@@ -14,8 +14,26 @@ class State:
 
     def mark(self, pr_key: str, review_id: int) -> None:
         entry = self.data.setdefault(pr_key, {"handled": []})
-        entry["handled"] = (entry["handled"] + [review_id])[-500:]
+        entry["handled"].append(review_id)
         self.save()
+
+    def migrate(self, permission_mode: str) -> None:
+        legacy = [k for k in self.data if k != "sessions" and "@" not in k]
+        for key in legacy:
+            self.data[f"{key}@{permission_mode}"] = self.data.pop(key)
+        if legacy:
+            self.save()
+
+    def prune(self, active_keys: set[str]) -> None:
+        dead = [
+            k
+            for k in self.data
+            if k != "sessions" and k.rsplit("@", 1)[0] not in active_keys
+        ]
+        for key in dead:
+            del self.data[key]
+        if dead:
+            self.save()
 
     def session_id(self, cwd: str) -> str | None:
         return self.data.get("sessions", {}).get(cwd)

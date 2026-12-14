@@ -65,6 +65,7 @@ def main() -> int:
         return 1
 
     state = State(DATA_DIR / "state.json")
+    state.migrate(permission_mode)
     watcher = Watcher(
         org, repos_root, state, auto_clone, dry_run, trusted_logins, permission_mode
     )
