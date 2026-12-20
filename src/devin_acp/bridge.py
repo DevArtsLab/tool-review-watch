@@ -10,7 +10,9 @@ hangs silently.
 import contextlib
 import itertools
 import json
+import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -20,6 +22,14 @@ from pathlib import Path
 
 class AcpError(Exception):
     pass
+
+
+_SECRET_RE = re.compile(r"(?i)(_API_KEY|_TOKEN|_SECRET|_PASSWORD|_PRIVATE_KEY|_CREDENTIALS)$")
+
+
+def _child_env() -> dict:
+    keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
+    return {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
 
 
 def _devin_bin() -> str:
@@ -41,6 +51,7 @@ class AcpBridge:
             text=True,
             bufsize=1,
             cwd=cwd,
+            env=_child_env(),
         )
         self.session_id: str | None = None
         self.alive = True
@@ -176,9 +187,7 @@ class AcpBridge:
                 msg = q.get(timeout=0.25)
                 self._drain_events(chunks)
                 if "error" in msg:
-                    raise AcpError(
-                        f"prompt: {msg['error'].get('message', msg['error'])}"
-                    ) from None
+                    raise AcpError(f"prompt: {msg['error'].get('message', msg['error'])}") from None
                 return "".join(chunks).strip()
             except queue.Empty:
                 if not self.alive:

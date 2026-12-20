@@ -74,9 +74,9 @@ def pr_review_state(repo: str, number: int) -> dict:
     threads: list[dict] = []
     cursor = None
     while True:
-        pr = _graphql(
-            _PR_REVIEW, owner=owner, name=name, pr=number, cursor=cursor or ""
-        )["repository"]["pullRequest"]
+        pr = _graphql(_PR_REVIEW, owner=owner, name=name, pr=number, cursor=cursor or "")[
+            "repository"
+        ]["pullRequest"]
         conn = pr["reviewThreads"]
         threads.extend(conn["nodes"])
         if not conn["pageInfo"]["hasNextPage"]:
@@ -115,10 +115,64 @@ query($owner: String!, $name: String!, $pr: Int!) {
 
 def pr_state(repo: str, number: int) -> str:
     owner, name = repo.split("/", 1)
-    return _graphql(_PR_STATE, owner=owner, name=name, pr=number)["repository"][
-        "pullRequest"
-    ]["state"]
+    return _graphql(_PR_STATE, owner=owner, name=name, pr=number)["repository"]["pullRequest"][
+        "state"
+    ]
 
 
 def clone_repo(repo: str, dest: str) -> None:
     subprocess.run(["gh", "repo", "clone", repo, dest], check=True)
+
+
+_MERGED_PRS = """
+query($q: String!, $cursor: String) {
+  search(query: $q, type: ISSUE, first: 50, after: $cursor) {
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        url
+        mergedAt
+        repository { nameWithOwner }
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+
+
+def merged_prs(org: str, since: str) -> list[dict]:
+    prs: list[dict] = []
+    cursor = None
+    q = f"org:{org} is:pr is:merged merged:>={since}"
+    while True:
+        data = _graphql(_MERGED_PRS, q=q, cursor=cursor or "")
+        search = data["search"]
+        prs.extend(n for n in search["nodes"] if n)
+        if not search["pageInfo"]["hasNextPage"]:
+            return prs
+        cursor = search["pageInfo"]["endCursor"]
+
+
+_PR_ACTIVITY = """
+query($owner: String!, $name: String!, $pr: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviewThreads { totalCount }
+      reviews { totalCount }
+      comments { totalCount }
+    }
+  }
+}
+"""
+
+
+def pr_review_activity(repo: str, number: int) -> int:
+    owner, name = repo.split("/", 1)
+    pr = _graphql(_PR_ACTIVITY, owner=owner, name=name, pr=number)["repository"]["pullRequest"]
+    return (
+        pr["reviewThreads"]["totalCount"]
+        + pr["reviews"]["totalCount"]
+        + pr["comments"]["totalCount"]
+    )

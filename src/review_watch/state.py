@@ -24,15 +24,20 @@ class State:
         for key in [k for k in self.data if k != "sessions" and "@" not in k]:
             dest = self.data.setdefault(f"{key}@{legacy_mode}", {"handled": []})
             known = set(dest["handled"])
-            dest["handled"] += [
-                i for i in self.data.pop(key)["handled"] if i not in known
-            ]
+            dest["handled"] += [i for i in self.data.pop(key)["handled"] if i not in known]
             moved = True
         if moved:
             self.save()
 
     def pr_keys(self) -> list[str]:
-        return [k for k in self.data if k != "sessions"]
+        return [k for k in self.data if "#" in k]
+
+    def harvest_since(self) -> str | None:
+        return self.data.get("harvest_since")
+
+    def set_harvest_since(self, ts: str) -> None:
+        self.data["harvest_since"] = ts
+        self.save()
 
     def retire(self, keys: set[str]) -> None:
         dead = [k for k in keys if k in self.data]

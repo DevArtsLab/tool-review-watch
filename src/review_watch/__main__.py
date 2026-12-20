@@ -56,6 +56,8 @@ def main() -> int:
     trusted = os.getenv("REVIEW_WATCH_TRUSTED_AUTHORS", "devin-ai-integration")
     trusted_logins = frozenset(s.strip() for s in trusted.split(",") if s.strip())
     permission_mode = os.getenv("REVIEW_WATCH_PERMISSION_MODE", "auto")
+    lessons_repo = os.getenv("REVIEW_WATCH_LESSONS_REPO", "agent-skills")
+    harvest = os.getenv("REVIEW_WATCH_HARVEST", "1") != "0"
     if permission_mode not in AcpBridge.PERMISSION_MODES:
         logging.getLogger("review-watch").error(
             "REVIEW_WATCH_PERMISSION_MODE must be one of %s, got %r",
@@ -76,7 +78,15 @@ def main() -> int:
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
     watcher = Watcher(
-        org, repos_root, state, auto_clone, dry_run, trusted_logins, permission_mode
+        org,
+        repos_root,
+        state,
+        auto_clone,
+        dry_run,
+        trusted_logins,
+        permission_mode,
+        lessons_repo,
+        harvest,
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s
