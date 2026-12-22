@@ -17,7 +17,17 @@ from review_watch.reviewfix import (
     write_attestation,
 )
 
-HOOK = Path(__file__).parent.parent / "githooks" / "pre-push"
+
+def _build_hook() -> Path:
+    import tempfile
+
+    out = Path(tempfile.mkdtemp()) / "pre-push"
+    build = Path(__file__).parent.parent / "scripts" / "build_hook.py"
+    subprocess.run([sys.executable, str(build), str(out)], check=True, capture_output=True)
+    return out
+
+
+HOOK = _build_hook()
 
 
 def git(repo: Path, *args: str) -> str:
@@ -71,14 +81,15 @@ def repo(tmp_path: Path) -> Path:
     return r
 
 
-def advance_origin_main(repo: Path, tmp_path: Path, name: str) -> None:
+def advance_origin_main(repo: Path, tmp_path: Path, name: str, fetch: bool = True) -> None:
     other = tmp_path / name
     origin = git(repo, "remote", "get-url", "origin")
     subprocess.run(["git", "clone", origin, str(other)], check=True, capture_output=True)
     configure(other)
     commit(other, f"{name}.txt", "main move\n", "main move")
     git(other, "push", "origin", "main")
-    git(repo, "fetch", "origin", "main")
+    if fetch:
+        git(repo, "fetch", "origin", "main")
 
 
 class FakeBridge:
@@ -240,6 +251,15 @@ class TestGitState:
         assert (repo / "other.txt").exists()
         assert (repo / "feat.txt").exists()
 
+    def test_sync_fetches_before_measuring_behind(self, repo, tmp_path):
+        advance_origin_main(repo, tmp_path, "other", fetch=False)
+        state = inspect_repo(repo)
+        assert state.behind == 0
+        merged = sync_default(state)
+        assert merged.synced
+        assert merged.behind == 0
+        assert (repo / "other.txt").exists()
+
     def test_diff_payload_committed(self, repo):
         state = inspect_repo(repo)
         payload, digest = diff_payload(state)
@@ -270,6 +290,22 @@ class TestRunGate:
         assert made[0][0]["agent_type"] == "review"
         assert made[0][0]["permission_mode"] == "readonly"
 
+    def test_dirty_tree_is_not_push_valid(self, repo):
+        (repo / "feat.txt").write_text("uncommitted\n")
+        rc = run_gate(repo, bridge_factory=fake_factory([CLEAN], []))
+        assert rc == 0
+        att = read_attestation(inspect_repo(repo).git_dir)
+        assert att["verdict"] == "clean"
+        assert not att["valid_for_push"]
+
+    def test_untracked_tree_stays_push_valid(self, repo):
+        (repo / "helper.txt").write_text("untracked\n")
+        rc = run_gate(repo, bridge_factory=fake_factory([CLEAN], []))
+        assert rc == 0
+        att = read_attestation(inspect_repo(repo).git_dir)
+        assert att["verdict"] == "clean"
+        assert att["valid_for_push"]
+
     def test_findings_then_clean(self, repo):
         made = []
         replies = [FINDINGS, FIXED, CLEAN]
@@ -292,6 +328,13 @@ class TestRunGate:
         made = []
         assert run_gate(repo, dry_run=True, bridge_factory=fake_factory([], made)) == 0
         assert not made
+
+    def test_dry_run_does_not_merge_default(self, repo, tmp_path):
+        advance_origin_main(repo, tmp_path, "other")
+        assert inspect_repo(repo).behind == 1
+        assert run_gate(repo, dry_run=True, bridge_factory=fake_factory([], [])) == 0
+        assert inspect_repo(repo).behind == 1
+        assert not (repo / "other.txt").exists()
 
     def test_default_branch_rejected(self, repo):
         git(repo, "checkout", "main")
@@ -340,6 +383,18 @@ class TestPrePushHook:
         r = run_hook(repo, self.push_line(repo))
         assert r.returncode == 1
         assert "no review-fix attestation" in r.stderr
+
+    def test_blocks_head_refspec_push(self, repo):
+        sha = git(repo, "rev-parse", "feat/work")
+        r = run_hook(repo, f"HEAD {sha} refs/heads/feat/work {'0' * 40}\n")
+        assert r.returncode == 1
+        assert "no review-fix attestation" in r.stderr
+
+    def test_allows_armed_head_refspec_push(self, repo):
+        self.arm(repo)
+        sha = git(repo, "rev-parse", "feat/work")
+        r = run_hook(repo, f"HEAD {sha} refs/heads/feat/work {'0' * 40}\n")
+        assert r.returncode == 0, r.stderr
 
     def test_blocks_new_commits(self, repo):
         self.arm(repo)

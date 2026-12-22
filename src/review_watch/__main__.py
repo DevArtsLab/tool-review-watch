@@ -1,5 +1,3 @@
-"""Entry point: python -m review_watch"""
-
 import logging
 import os
 import sys
@@ -16,26 +14,31 @@ DATA_DIR = REPO_ROOT / "data"
 SLUG = "tool-review-watch"
 
 
-def _config_path() -> Path | None:
+def _config_paths() -> list[Path]:
     if p := os.getenv("REVIEW_WATCH_CONFIG"):
-        return Path(p)
+        return [Path(os.path.expanduser(p))]
+    paths = []
+    local = REPO_ROOT / ".env.local"
+    if local.exists():
+        paths.append(local)
     for parent in [REPO_ROOT, *REPO_ROOT.parents]:
         if (parent / ".workspace.json").exists():
             store = parent / "config" / "projects" / SLUG / "config"
-            return store / "review-watch.env"
-    return None
+            paths.append(store / "review-watch.env")
+            break
+    return paths
 
 
 def _load_config() -> None:
-    path = _config_path()
-    if not path or not path.exists():
-        return
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    for path in _config_paths():
+        if not path.exists():
             continue
-        key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
 def main() -> int:

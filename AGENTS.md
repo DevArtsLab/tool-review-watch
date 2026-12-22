@@ -9,6 +9,6 @@ tool-review-watch - Polls org PRs for unresolved review comments and hands fixes
 
 ## Non-obvious
 
-- `src/devin_acp/` is the reusable bridge library (ported from session-voice `devin_bridge.py`): permission requests auto-answer with the first allow option, or the turn hangs silently.
+- `src/devin_acp/` is the reusable bridge library, ported from session-voice `devin_bridge.py`; its module docstring carries the permission-answering contract.
 - Dedupe state and cached Devin session ids live in `data/state.json` (gitignored).
 - Launchd template lives in the workspace scripts repo (`scripts/launchd/review-watch.plist`); bootstrap renders `com.<lab>.review-watch`.

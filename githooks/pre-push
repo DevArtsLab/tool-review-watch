@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """pre-push review gate: block feature-branch pushes without a fresh clean review-fix attestation.
 
-Self-contained stdlib script; install per clone with scripts/install-review-gate.sh.
+Template for scripts/build_hook.py, which embeds pushscan at the marker and emits
+the self-contained artifact deployed to the lab shared hooks directory.
 Bypass for emergencies: git push --no-verify.
 """
 
@@ -9,6 +10,8 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+
+# __PUSHSOURCE_EMBED__
 
 ZERO = "0" * 40
 DEFAULTS = ("main", "master")
@@ -41,11 +44,22 @@ def main() -> int:
         parts = line.split()
         if len(parts) < 4:
             continue
-        local_ref, local_sha = parts[0], parts[1]
-        if local_sha == ZERO or not local_ref.startswith("refs/heads/"):
+        local_sha, remote_ref = parts[1], parts[2]
+        if local_sha == ZERO or not remote_ref.startswith("refs/heads/"):
             continue
-        branch = local_ref[len("refs/heads/"):]
+        branch = remote_ref[len("refs/heads/"):]
         if branch == default:
+            continue
+
+        scan_out = git("diff", f"origin/{default}...{local_sha}")
+        scan = scan_diff(scan_out, load_scan_config(Path.cwd()))
+        scan_blockers, scan_warnings = summarize(scan)
+        for f in scan_warnings:
+            print(f"scan: {f.line()}", file=sys.stderr)
+        if scan_blockers:
+            for f in scan_blockers:
+                print(f"scan: {f.line()}", file=sys.stderr)
+            failures.append((branch, f"content scan found {len(scan_blockers)} blocker(s)"))
             continue
 
         att_path = git_path / "review-fix" / "attestation.json"

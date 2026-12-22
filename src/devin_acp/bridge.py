@@ -24,7 +24,10 @@ class AcpError(Exception):
     pass
 
 
-_SECRET_RE = re.compile(r"(?i)(_API_KEY|_TOKEN|_SECRET|_PASSWORD|_PRIVATE_KEY|_CREDENTIALS)$")
+_SECRET_RE = re.compile(
+    r"(?i)(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|PRIVATE_KEY|"
+    r"CREDENTIALS?|ACCESS_KEY|SESSION_KEY)(_|$)"
+)
 
 
 def _child_env() -> dict:

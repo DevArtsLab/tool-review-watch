@@ -1,4 +1,4 @@
-"""Pre-push review-fix gate: sync main, review the diff, fix findings, attest.
+"""Pre-push review-fix gate.
 
 One user-invoked pass per feature branch. The attestation it writes is what
 the fleet pre-push hook verifies; the hook itself never runs agent work.
@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from devin_acp import AcpBridge, AcpError
+from review_watch.pushscan import load_scan_config, scan_diff, summarize
 
 log = logging.getLogger("review-fix")
 
@@ -110,6 +111,8 @@ def inspect_repo(repo: Path) -> GitState:
 
 
 def sync_default(state: GitState) -> GitState:
+    _git(state.repo, "fetch", "origin", state.default)
+    state = inspect_repo(state.repo)
     if state.behind == 0:
         state.synced = True
         return state
@@ -121,7 +124,6 @@ def sync_default(state: GitState) -> GitState:
         )
         return state
     log.info("merging origin/%s into %s (%d behind)", state.default, state.branch, state.behind)
-    _git(state.repo, "fetch", "origin", state.default)
     r = _git(
         state.repo,
         "merge",
@@ -167,6 +169,10 @@ def parse_verdict(text: str) -> dict:
 
 def review_prompt(state: GitState, payload: str) -> str:
     parts = [
+        "Before judging anything: read AGENTS.md and any repo rules, and check which skills "
+        "in the skills directories apply to this change. Review against those conventions; "
+        "never flag behavior the repo's own rules or skills explicitly endorse, and do flag "
+        "violations of them even when the code would look fine by generic standards.",
         f"Review the pending changes on branch {state.branch} in this repository.",
         f"The diff is everything versus origin/{state.default}"
         + (" plus uncommitted working-tree changes" if state.dirty else "")
@@ -209,6 +215,8 @@ findings; no drive-by refactors.
 
 Rules:
 - additive commits only: never amend, rebase, reset, or push
+- stage only files you changed yourself, by explicit path; never git add -A, git add ., or commit -a
+- uncommitted or untracked files that predate your work belong to the user: never stage or edit them
 - run the repository's verification (make check, or the Makefile test target) before committing
 - if verification fails because of your change, fix the cause and rerun it
 - commit the fixes with a conventional commit message starting with fix:
@@ -291,19 +299,31 @@ def run_gate(
     state = inspect_repo(repo)
     if state.on_default:
         raise GateError(f"on the default branch {state.branch}; switch to a feature branch")
-    state = sync_default(state)
+    if not dry_run:
+        state = sync_default(state)
     was_synced = state.synced
     payload, diff_hash = diff_payload(state)
     if not payload.strip():
         log.info("nothing to review: no diff versus origin/%s", state.default)
         return 0
+
+    scan = scan_diff(payload, load_scan_config(state.repo))
+    blockers, scan_warnings = summarize(scan)
+    for f in scan_warnings:
+        log.warning("scan: %s", f.line())
+    if blockers:
+        for f in blockers:
+            log.error("scan: %s", f.line())
+        raise GateError(
+            f"content scan found {len(blockers)} blocker(s); remove them before review-fix can run"
+        )
     if dry_run:
         log.info(
-            "dry-run: would review %d bytes of diff on %s (dirty=%s, synced=%s)",
+            "dry-run: would review %d bytes of diff on %s (dirty=%s, behind=%d)",
             len(payload),
             state.branch,
             state.dirty,
-            state.synced,
+            state.behind,
         )
         return 0
 
@@ -369,7 +389,7 @@ def run_gate(
         )
         return 1
 
-    valid_for_push = state.behind == 0
+    valid_for_push = state.behind == 0 and not state.dirty
     att = Attestation(
         head=state.head,
         base=state.base,
@@ -386,8 +406,15 @@ def run_gate(
         log.info("clean after %d round(s); push gate armed (%s)", rounds, path)
     else:
         log.warning(
-            "review clean but main was never merged (dirty tree, %d behind); "
-            "commit everything and rerun before pushing",
+            "review clean but not push-valid (behind=%d, dirty=%s); "
+            "commit or ignore all work and rerun before pushing",
             state.behind,
+            state.dirty,
+        )
+    if state.untracked:
+        log.warning(
+            "%d untracked file(s) were not reviewed or pushed; "
+            "commit them if they belong to the change",
+            state.untracked,
         )
     return 0
