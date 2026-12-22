@@ -1,0 +1,365 @@
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from review_watch.reviewfix import (
+    Attestation,
+    GateError,
+    attestation_matches,
+    diff_payload,
+    inspect_repo,
+    parse_verdict,
+    read_attestation,
+    run_gate,
+    sync_default,
+    write_attestation,
+)
+
+HOOK = Path(__file__).parent.parent / "githooks" / "pre-push"
+
+
+def git(repo: Path, *args: str) -> str:
+    r = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return r.stdout.strip()
+
+
+def commit(repo: Path, name: str, content: str, message: str) -> str:
+    (repo / name).write_text(content)
+    git(repo, "add", name)
+    git(
+        repo,
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-m",
+        message,
+    )
+    return git(repo, "rev-parse", "HEAD")
+
+
+def configure(r: Path) -> None:
+    git(r, "config", "user.email", "t@example.com")
+    git(r, "config", "user.name", "t")
+    empty_hooks = r / ".empty-hooks"
+    empty_hooks.mkdir(exist_ok=True)
+    git(r, "config", "core.hooksPath", str(empty_hooks))
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    configure(seed)
+    commit(seed, "base.txt", "base\n", "base")
+    git(seed, "push", "origin", "main")
+    r = tmp_path / "repo"
+    subprocess.run(["git", "clone", str(bare), str(r)], check=True, capture_output=True)
+    configure(r)
+    git(r, "checkout", "-b", "feat/work")
+    commit(r, "feat.txt", "feature\n", "feat")
+    return r
+
+
+def advance_origin_main(repo: Path, tmp_path: Path, name: str) -> None:
+    other = tmp_path / name
+    origin = git(repo, "remote", "get-url", "origin")
+    subprocess.run(["git", "clone", origin, str(other)], check=True, capture_output=True)
+    configure(other)
+    commit(other, f"{name}.txt", "main move\n", "main move")
+    git(other, "push", "origin", "main")
+    git(repo, "fetch", "origin", "main")
+
+
+class FakeBridge:
+    def __init__(self, replies):
+        self.replies = replies
+        self.kwargs = None
+        self.session_started = False
+
+    def new_session(self):
+        self.session_started = True
+
+    def prompt(self, text, timeout=0):
+        assert self.replies, "unexpected extra prompt"
+        return self.replies.pop(0)
+
+    def close(self):
+        pass
+
+
+def fake_factory(replies, made):
+    def factory(cwd, **kw):
+        bridge = FakeBridge(replies)
+        made.append((kw, bridge))
+        return bridge
+
+    return factory
+
+
+CLEAN = 'reviewed everything\n```json\n{"verdict": "clean", "findings": []}\n```\n'
+FINDINGS = (
+    'found issues\n```json\n{"verdict": "findings", '
+    '"findings": [{"severity": "high", "file": "feat.txt", "summary": "bad"}]}\n```\n'
+)
+FIXED = 'fixed\n```json\n{"fixed": 1, "skipped": 0, "verification": "ok", "committed": true}\n```\n'
+
+
+class TestParseVerdict:
+    def test_clean(self):
+        assert parse_verdict(CLEAN) == {"verdict": "clean", "findings": []}
+
+    def test_findings(self):
+        data = parse_verdict(FINDINGS)
+        assert data["verdict"] == "findings"
+        assert data["findings"][0]["file"] == "feat.txt"
+
+    def test_uses_last_block(self):
+        text = '```json\n{"verdict": "findings", "findings": []}\n```\nnoise\n' + CLEAN
+        assert parse_verdict(text)["verdict"] == "clean"
+
+    def test_no_block(self):
+        with pytest.raises(GateError, match="no fenced json"):
+            parse_verdict("no json here")
+
+    def test_invalid_json(self):
+        with pytest.raises(GateError, match="not valid json"):
+            parse_verdict("```json\n{oops}\n```")
+
+    def test_bad_verdict_value(self):
+        with pytest.raises(GateError, match="unexpected verdict"):
+            parse_verdict('```json\n{"verdict": "maybe", "findings": []}\n```')
+
+    def test_findings_not_list(self):
+        with pytest.raises(GateError, match="not a list"):
+            parse_verdict('```json\n{"verdict": "clean", "findings": {}}\n```')
+
+
+class TestAttestation:
+    def att(self, head="h", base="b"):
+        return Attestation(
+            head=head,
+            base=base,
+            diff_sha256="d",
+            verdict="clean",
+            rounds=1,
+            synced=True,
+            valid_for_push=True,
+            timestamp="t",
+            run_dir="r",
+        )
+
+    def test_roundtrip(self, tmp_path):
+        write_attestation(tmp_path, self.att())
+        data = read_attestation(tmp_path)
+        assert data["head"] == "h"
+        assert data["verdict"] == "clean"
+
+    def test_read_missing(self, tmp_path):
+        assert read_attestation(tmp_path) is None
+
+    def test_read_corrupt(self, tmp_path):
+        store = tmp_path / "review-fix"
+        store.mkdir()
+        (store / "attestation.json").write_text("{nope")
+        assert read_attestation(tmp_path) is None
+
+    def test_matches_happy(self):
+        ok, reason = attestation_matches(self.att().__dict__, "h", "b")
+        assert ok and not reason
+
+    def test_matches_none(self):
+        ok, reason = attestation_matches(None, "h", "b")
+        assert not ok and "no review-fix" in reason
+
+    def test_matches_head_moved(self):
+        ok, reason = attestation_matches(self.att().__dict__, "other", "b")
+        assert not ok and "commits changed" in reason
+
+    def test_matches_base_moved(self):
+        ok, reason = attestation_matches(self.att().__dict__, "h", "moved")
+        assert not ok and "default branch moved" in reason
+
+    def test_matches_unclean(self):
+        bad = self.att().__dict__ | {"verdict": "findings"}
+        ok, reason = attestation_matches(bad, "h", "b")
+        assert not ok and "did not finish clean" in reason
+
+
+class TestGitState:
+    def test_inspect(self, repo):
+        state = inspect_repo(repo)
+        assert state.branch == "feat/work"
+        assert state.default == "main"
+        assert state.behind == 0
+        assert not state.dirty
+
+    def test_dirty_detection(self, repo):
+        (repo / "feat.txt").write_text("changed\n")
+        assert inspect_repo(repo).dirty
+
+    def test_untracked_is_not_dirty(self, repo):
+        (repo / "scratch.txt").write_text("new\n")
+        state = inspect_repo(repo)
+        assert not state.dirty
+        assert state.untracked == 1
+
+    def test_detached_rejected(self, repo):
+        git(repo, "checkout", "--detach", "HEAD")
+        with pytest.raises(GateError, match="detached"):
+            inspect_repo(repo)
+
+    def test_sync_noop_when_up_to_date(self, repo):
+        state = sync_default(inspect_repo(repo))
+        assert state.synced
+
+    def test_sync_skips_dirty_tree(self, repo, tmp_path):
+        advance_origin_main(repo, tmp_path, "other")
+        (repo / "feat.txt").write_text("dirty\n")
+        state = sync_default(inspect_repo(repo))
+        assert state.behind == 1
+        assert not state.synced
+
+    def test_sync_merges_when_behind_and_clean(self, repo, tmp_path):
+        advance_origin_main(repo, tmp_path, "other")
+        state = inspect_repo(repo)
+        assert state.behind == 1
+        merged = sync_default(state)
+        assert merged.synced
+        assert merged.behind == 0
+        assert (repo / "other.txt").exists()
+        assert (repo / "feat.txt").exists()
+
+    def test_diff_payload_committed(self, repo):
+        state = inspect_repo(repo)
+        payload, digest = diff_payload(state)
+        assert "feature" in payload
+        assert len(digest) == 64
+
+    def test_diff_payload_includes_working_tree(self, repo):
+        (repo / "feat.txt").write_text("uncommitted\n")
+        state = inspect_repo(repo)
+        payload, _ = diff_payload(state)
+        assert "uncommitted" in payload
+
+
+class TestRunGate:
+    def test_empty_diff_exits_early(self, repo):
+        git(repo, "checkout", "main")
+        git(repo, "checkout", "-b", "feat/empty")
+        assert run_gate(repo) == 0
+
+    def test_clean_first_round(self, repo):
+        made = []
+        rc = run_gate(repo, bridge_factory=fake_factory([CLEAN], made))
+        assert rc == 0
+        att = read_attestation(inspect_repo(repo).git_dir)
+        assert att["verdict"] == "clean"
+        assert att["rounds"] == 1
+        assert att["valid_for_push"]
+        assert made[0][0]["agent_type"] == "review"
+        assert made[0][0]["permission_mode"] == "readonly"
+
+    def test_findings_then_clean(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, CLEAN]
+        rc = run_gate(repo, bridge_factory=fake_factory(replies, made))
+        assert rc == 0
+        att = read_attestation(inspect_repo(repo).git_dir)
+        assert att["rounds"] == 2
+        assert made[1][0].get("agent_type") is None
+        assert made[1][0]["permission_mode"] == "auto"
+        assert not replies
+
+    def test_escalates_at_cap(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS]
+        rc = run_gate(repo, max_rounds=3, bridge_factory=fake_factory(replies, made))
+        assert rc == 1
+        assert read_attestation(inspect_repo(repo).git_dir) is None
+
+    def test_dry_run_spawns_nothing(self, repo):
+        made = []
+        assert run_gate(repo, dry_run=True, bridge_factory=fake_factory([], made)) == 0
+        assert not made
+
+    def test_default_branch_rejected(self, repo):
+        git(repo, "checkout", "main")
+        with pytest.raises(GateError, match="default branch"):
+            run_gate(repo)
+
+
+def run_hook(repo: Path, stdin_text: str):
+    return subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        cwd=repo,
+    )
+
+
+class TestPrePushHook:
+    def push_line(self, repo: Path, branch="feat/work", sha=None) -> str:
+        sha = sha or git(repo, "rev-parse", branch)
+        return f"refs/heads/{branch} {sha} refs/heads/{branch} {'0' * 40}\n"
+
+    def arm(self, repo: Path):
+        state = inspect_repo(repo)
+        write_attestation(
+            state.git_dir,
+            Attestation(
+                head=state.head,
+                base=state.base,
+                diff_sha256="d",
+                verdict="clean",
+                rounds=1,
+                synced=True,
+                valid_for_push=True,
+                timestamp="t",
+                run_dir="r",
+            ),
+        )
+
+    def test_allows_armed_push(self, repo):
+        self.arm(repo)
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 0, r.stderr
+
+    def test_blocks_missing_attestation(self, repo):
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "no review-fix attestation" in r.stderr
+
+    def test_blocks_new_commits(self, repo):
+        self.arm(repo)
+        commit(repo, "more.txt", "more\n", "more work")
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "commits changed" in r.stderr
+
+    def test_blocks_moved_default(self, repo, tmp_path):
+        self.arm(repo)
+        advance_origin_main(repo, tmp_path, "other")
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "moved since" in r.stderr
+
+    def test_skips_default_branch_push(self, repo):
+        sha = git(repo, "rev-parse", "main")
+        r = run_hook(repo, f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n")
+        assert r.returncode == 0, r.stderr
+
+    def test_skips_deletion(self, repo):
+        r = run_hook(repo, f"refs/heads/feat/work {'0' * 40} refs/heads/feat/work abc\n")
+        assert r.returncode == 0, r.stderr

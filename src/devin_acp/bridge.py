@@ -39,12 +39,25 @@ def _devin_bin() -> str:
 class AcpBridge:
     PERMISSION_MODES = ("auto", "readonly")
 
-    def __init__(self, cwd: str, permission_mode: str = "auto", client_name: str = "review-watch"):
+    AGENT_TYPES = (None, "review")
+
+    def __init__(
+        self,
+        cwd: str,
+        permission_mode: str = "auto",
+        client_name: str = "review-watch",
+        agent_type: str | None = None,
+    ):
         if permission_mode not in self.PERMISSION_MODES:
             raise ValueError(f"unknown permission_mode: {permission_mode!r}")
+        if agent_type not in self.AGENT_TYPES:
+            raise ValueError(f"unknown agent_type: {agent_type!r}")
         self.cwd = cwd
+        argv = [_devin_bin(), "acp"]
+        if agent_type:
+            argv += ["--agent-type", agent_type]
         self.proc = subprocess.Popen(
-            [_devin_bin(), "acp"],
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
