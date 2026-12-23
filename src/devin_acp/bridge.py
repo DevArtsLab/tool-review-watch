@@ -132,10 +132,12 @@ class AcpBridge:
         rid, method, params = msg["id"], msg["method"], msg.get("params", {})
         if method == "session/request_permission":
             options = params.get("options", [])
-            kinds = ("allow",) if self.permission_mode != "readonly" else ("reject",)
+            readonly = self.permission_mode == "readonly"
+            kinds = ("reject",) if readonly else ("allow",)
+            fallback = None if readonly else (options[0] if options else None)
             chosen = next(
                 (o for o in options if str(o.get("kind", "")).startswith(kinds)),
-                options[0] if options else None,
+                fallback,
             )
             result = (
                 {"outcome": {"outcome": "selected", "optionId": chosen["optionId"]}}

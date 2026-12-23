@@ -1,5 +1,6 @@
 """Poll loop: find unhandled reviews on open PRs, dispatch to local Devin."""
 
+import json
 import logging
 import re
 import subprocess
@@ -79,6 +80,15 @@ def _single_line(text: str, limit: int = 200) -> str:
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
+def _lessons_tree_dirty(cwd: Path) -> bool:
+    r = subprocess.run(
+        ["git", "-C", str(cwd), "status", "--porcelain", "--", "lessons/"],
+        capture_output=True,
+        text=True,
+    )
+    return bool(r.returncode == 0 and r.stdout.strip())
+
+
 def _harvest_instruction(repo: str, number: int, title: str, url: str) -> str:
     title_text = _single_line(title)
     return (
@@ -92,8 +102,28 @@ def _harvest_instruction(repo: str, number: int, title: str, url: str) -> str:
         "extract only findings that generalize beyond that one bug; write each "
         f"as a positive checkable rule tagged ({repo.split('/', 1)[1]}#{number}); "
         "append each to the matching lessons/*.md domain file in this repo. "
-        "Work on a feature branch; do not commit, push, or open a pull request."
+        "Work on a feature branch; do not commit, push, or open a pull request. "
+        "End your reply with exactly one fenced json block, no text after it:\n"
+        "```json\n"
+        '{\n  "lessons_written": <count>,\n  "notes": "one line"\n}\n'
+        "```\n"
+        "lessons_written is the number of rules you actually appended; 0 means nothing "
+        "generalizable. Never claim writes you did not complete."
     )
+
+
+def _harvest_result(reply: str) -> int | None:
+    blocks = re.findall(r"```json\s*\n(.*?)```", reply, re.DOTALL)
+    if not blocks:
+        return None
+    try:
+        data = json.loads(blocks[-1])
+    except json.JSONDecodeError:
+        return None
+    count = data.get("lessons_written")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        return None
+    return count
 
 
 def _instruction(repo: str, number: int, branch: str, comments: list) -> str:
@@ -239,6 +269,19 @@ class Watcher:
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
+                blocked = True
+                continue
+            written = _harvest_result(reply)
+            if written is None:
+                log.error("%s reply missing the harvest result contract; not marking handled", key)
+                blocked = True
+                continue
+            if written > 0 and not _lessons_tree_dirty(cwd):
+                log.error(
+                    "%s claims %d lessons but the lessons tree is clean; not marking",
+                    key,
+                    written,
+                )
                 blocked = True
                 continue
             self.state.mark(key, pr["number"])

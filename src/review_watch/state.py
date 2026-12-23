@@ -21,7 +21,15 @@ class State:
         if not legacy_mode:
             return
         moved = False
-        for key in [k for k in self.data if k != "sessions" and "@" not in k]:
+        for key in [
+            k
+            for k in self.data
+            if k != "sessions"
+            and "@" not in k
+            and not k.startswith("harvest")
+            and isinstance(self.data[k], dict)
+            and isinstance(self.data[k].get("handled"), list)
+        ]:
             dest = self.data.setdefault(f"{key}@{legacy_mode}", {"handled": []})
             known = set(dest["handled"])
             dest["handled"] += [i for i in self.data.pop(key)["handled"] if i not in known]

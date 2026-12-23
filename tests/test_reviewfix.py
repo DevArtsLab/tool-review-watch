@@ -418,3 +418,97 @@ class TestPrePushHook:
     def test_skips_deletion(self, repo):
         r = run_hook(repo, f"refs/heads/feat/work {'0' * 40} refs/heads/feat/work abc\n")
         assert r.returncode == 0, r.stderr
+
+
+class TestVerdictValidation:
+    def test_malformed_findings_dropped(self):
+        findings = [
+            {"severity": "critical", "file": "a", "summary": "x"},
+            {"severity": "high", "file": "a.py", "summary": "real"},
+            "junk",
+            {"severity": "high", "file": "", "summary": "x"},
+        ]
+        import json as j
+
+        reply = "```json\n" + j.dumps({"verdict": "findings", "findings": findings}) + "\n```"
+        result = parse_verdict(reply)
+        assert result["findings"] == [{"severity": "high", "file": "a.py", "summary": "real"}]
+
+    def test_findings_capped(self):
+        findings = [{"severity": "low", "file": "f", "summary": "s"}] * 100
+        import json as j
+
+        reply = "```json\n" + j.dumps({"verdict": "findings", "findings": findings}) + "\n```"
+        assert len(parse_verdict(reply)["findings"]) == 50
+
+    def test_fields_truncated(self):
+        findings = [{"severity": "low", "file": "f" * 400, "summary": "s" * 600}]
+        import json as j
+
+        reply = "```json\n" + j.dumps({"verdict": "findings", "findings": findings}) + "\n```"
+        out = parse_verdict(reply)["findings"][0]
+        assert len(out["file"]) == 300 and len(out["summary"]) == 500
+
+    def test_extra_keys_stripped(self):
+        findings = [{"severity": "low", "file": "f", "summary": "s", "run": "rm -rf /"}]
+        import json as j
+
+        reply = "```json\n" + j.dumps({"verdict": "findings", "findings": findings}) + "\n```"
+        assert "run" not in parse_verdict(reply)["findings"][0]
+
+
+class TestHistoryScan:
+    def test_commit_then_delete_secret_blocks_wrapper(self, repo):
+        commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "add leak")
+        (repo / "leak.txt").unlink()
+        git(repo, "rm", "-q", "leak.txt")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "remove leak",
+        )
+        with pytest.raises(GateError, match="content scan"):
+            run_gate(repo, bridge_factory=lambda *a, **k: None)
+
+    def test_commit_then_delete_secret_blocks_hook(self, repo):
+        commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "add leak")
+        (repo / "leak.txt").unlink()
+        git(repo, "rm", "-q", "leak.txt")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "remove leak",
+        )
+        self_arm(repo)
+        sha = git(repo, "rev-parse", "feat/work")
+        r = run_hook(repo, f"refs/heads/feat/work {sha} refs/heads/feat/work {'0' * 40}\n")
+        assert r.returncode == 1
+        assert "content scan" in r.stderr
+
+    def test_default_branch_push_scanned(self, repo):
+        sha_c = commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "add leak")
+        r = run_hook(repo, f"refs/heads/main {sha_c} refs/heads/main {'0' * 40}\n")
+        assert r.returncode == 1
+        assert "content scan" in r.stderr
+
+    def test_scan_failure_fails_closed(self, repo):
+        dead = "f" * 40
+        r = run_hook(repo, f"refs/heads/feat/work {dead} refs/heads/feat/work {'0' * 40}\n")
+        assert r.returncode == 1
+        assert "scan failed" in r.stderr
+
+
+def self_arm(repo: Path):
+    state = inspect_repo(repo)
+    write_attestation(
+        state.git_dir,
+        Attestation(
+            head=state.head,
+            base=state.base,
+            diff_sha256="d",
+            verdict="clean",
+            rounds=1,
+            synced=True,
+            valid_for_push=True,
+            timestamp="t",
+            run_dir="r",
+        ),
+    )

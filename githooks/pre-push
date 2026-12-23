@@ -22,6 +22,11 @@ def git(*args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def git_checked(*args: str) -> tuple[str, str]:
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    return (r.stdout if r.returncode == 0 else "", r.stderr.strip() if r.returncode else "")
+
+
 def main() -> int:
     git_dir = git("rev-parse", "--git-dir")
     if not git_dir:
@@ -48,10 +53,11 @@ def main() -> int:
         if local_sha == ZERO or not remote_ref.startswith("refs/heads/"):
             continue
         branch = remote_ref[len("refs/heads/"):]
-        if branch == default:
-            continue
 
-        scan_out = git("diff", f"origin/{default}...{local_sha}")
+        scan_out, scan_err = git_checked("log", "-p", "--format=", f"origin/{default}..{local_sha}")
+        if scan_err:
+            failures.append((branch, f"scan failed ({scan_err}); failing closed"))
+            continue
         scan = scan_diff(scan_out, load_scan_config(Path.cwd()))
         scan_blockers, scan_warnings = summarize(scan)
         for f in scan_warnings:
@@ -60,6 +66,8 @@ def main() -> int:
             for f in scan_blockers:
                 print(f"scan: {f.line()}", file=sys.stderr)
             failures.append((branch, f"content scan found {len(scan_blockers)} blocker(s)"))
+            continue
+        if branch == default:
             continue
 
         att_path = git_path / "review-fix" / "attestation.json"

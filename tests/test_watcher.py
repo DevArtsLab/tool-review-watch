@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 import review_watch.gh as gh
@@ -178,9 +180,11 @@ class _Bridge:
     def load_session(self, session_id):
         return {}
 
+    reply = "ok"
+
     def prompt(self, text, timeout=1800):
         self.prompts.append(text)
-        return "ok"
+        return self.reply
 
     def close(self):
         pass
@@ -277,11 +281,22 @@ def test_harvest_first_poll_sets_watermark(tmp_path, monkeypatch):
     assert state.harvest_since() is not None
 
 
+def _dirty_lessons_repo(root: Path) -> None:
+    import subprocess
+
+    repo = root / "agent-skills"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    (repo / "lessons").mkdir()
+    (repo / "lessons" / "new-rule.md").write_text("rule\n")
+
+
 def test_harvest_dispatches_to_lessons_repo(tmp_path, monkeypatch):
     _Bridge.prompts = []
+    _Bridge.reply = 'harvested\n```json\n{"lessons_written": 1, "notes": "ok"}\n```'
     state = _state(tmp_path)
     state.set_harvest_since("2026-12-17T00:00:00Z")
-    (tmp_path / "agent-skills").mkdir()
+    _dirty_lessons_repo(tmp_path)
     monkeypatch.setattr(gh, "open_prs", lambda org: [])
     monkeypatch.setattr(gh, "merged_prs", lambda org, since: [_merged_pr("o/r", 9)])
     monkeypatch.setattr(gh, "pr_review_activity", lambda repo, n: 3)
@@ -292,6 +307,40 @@ def test_harvest_dispatches_to_lessons_repo(tmp_path, monkeypatch):
     assert "devartslab-review-lessons" in _Bridge.prompts[0]
     assert state.handled("harvest:o/r#9", 9)
     assert state.harvest_since() == "2026-12-17T20:00:00Z"
+
+
+def test_harvest_missing_contract_not_marked(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    _Bridge.reply = "I wrote things, honest"
+    state = _state(tmp_path)
+    state.set_harvest_since("2026-12-17T00:00:00Z")
+    _dirty_lessons_repo(tmp_path)
+    monkeypatch.setattr(gh, "open_prs", lambda org: [])
+    monkeypatch.setattr(gh, "merged_prs", lambda org, since: [_merged_pr("o/r", 9)])
+    monkeypatch.setattr(gh, "pr_review_activity", lambda repo, n: 3)
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    w = watcher.Watcher("o", tmp_path, state)
+    assert w.poll_once() == 0
+    assert not state.handled("harvest:o/r#9", 9)
+
+
+def test_harvest_claimed_writes_clean_tree_not_marked(tmp_path, monkeypatch):
+    import subprocess
+
+    _Bridge.prompts = []
+    _Bridge.reply = '```json\n{"lessons_written": 2, "notes": "x"}\n```'
+    state = _state(tmp_path)
+    state.set_harvest_since("2026-12-17T00:00:00Z")
+    repo = tmp_path / "agent-skills"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    monkeypatch.setattr(gh, "open_prs", lambda org: [])
+    monkeypatch.setattr(gh, "merged_prs", lambda org, since: [_merged_pr("o/r", 9)])
+    monkeypatch.setattr(gh, "pr_review_activity", lambda repo, n: 3)
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    w = watcher.Watcher("o", tmp_path, state)
+    assert w.poll_once() == 0
+    assert not state.handled("harvest:o/r#9", 9)
 
 
 def test_harvest_skips_pr_without_review_activity(tmp_path, monkeypatch):
@@ -366,3 +415,29 @@ def test_harvest_same_timestamp_unhandled_pr_still_runs(tmp_path, monkeypatch):
     w = watcher.Watcher("o", tmp_path, state)
     assert w.poll_once() == 0
     assert state.handled("harvest:o/r#9", 9)
+
+
+class TestHarvestResult:
+    def test_valid_contract(self):
+        from review_watch.watcher import _harvest_result
+
+        reply = 'done\n```json\n{"lessons_written": 2, "notes": "ok"}\n```'
+        assert _harvest_result(reply) == 2
+
+    def test_zero_is_valid(self):
+        from review_watch.watcher import _harvest_result
+
+        reply = '```json\n{"lessons_written": 0, "notes": "nothing general"}\n```'
+        assert _harvest_result(reply) == 0
+
+    def test_missing_contract_rejected(self):
+        from review_watch.watcher import _harvest_result
+
+        assert _harvest_result("I could not write anything") is None
+
+    def test_invalid_types_rejected(self):
+        from review_watch.watcher import _harvest_result
+
+        assert _harvest_result('```json\n{"lessons_written": "two"}\n```') is None
+        assert _harvest_result('```json\n{"lessons_written": -1}\n```') is None
+        assert _harvest_result('```json\n{"lessons_written": true}\n```') is None
