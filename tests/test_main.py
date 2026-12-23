@@ -58,3 +58,43 @@ def test_explicit_config_replaces_file_discovery(tmp_path, monkeypatch):
     main._load_config()
 
     assert os.environ["REVIEW_WATCH_ORG"] == "explicit"
+
+
+def test_identity_org_reads_manifest(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".workspace.json").write_text("{}")
+    identity = workspace / "config" / "identity"
+    identity.mkdir(parents=True)
+    (identity / "devartslab.json").write_text('{"github": {"org": "DevArtsLab"}}')
+    (identity / "identity.schema.json").write_text("{}")
+    repo = workspace / "tool-review-watch"
+    repo.mkdir()
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+
+    assert main._identity_org() == "DevArtsLab"
+
+
+def test_identity_org_prefers_lab_conf_name(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".workspace.json").write_text("{}")
+    (workspace / "scripts").mkdir()
+    (workspace / "scripts" / "lab.conf").write_text("LAB_NAME=acme\n")
+    identity = workspace / "config" / "identity"
+    identity.mkdir(parents=True)
+    (identity / "acme.json").write_text('{"github": {"org": "AcmeOrg"}}')
+    (identity / "other.json").write_text('{"github": {"org": "OtherOrg"}}')
+    repo = workspace / "tool-review-watch"
+    repo.mkdir()
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+
+    assert main._identity_org() == "AcmeOrg"
+
+
+def test_identity_org_empty_without_workspace(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+
+    assert main._identity_org() == ""

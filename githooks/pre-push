@@ -3,7 +3,6 @@
 
 Template for scripts/build_hook.py, which embeds pushscan at the marker and emits
 the self-contained artifact deployed to the lab shared hooks directory.
-Bypass for emergencies: git push --no-verify.
 """
 
 import json
@@ -90,7 +89,7 @@ def main() -> int:
         return 0
     for branch, reason in failures:
         print(f"review gate: {branch}: {reason}", file=sys.stderr)
-    print("review gate: push blocked; use --no-verify only for emergencies", file=sys.stderr)
+    print("review gate: push blocked; run review-fix first", file=sys.stderr)
     return 1
 
 

@@ -158,7 +158,7 @@ def load_scan_config(repo: Path) -> dict:
 
 def scan_diff(diff_text: str, config: dict | None = None) -> list[Finding]:
     config = config or {}
-    public = bool(config.get("public"))
+    public = bool(config.get("public", True))
     extra_block = [re.compile(p) for p in config.get("block_patterns", [])]
     extra_warn = [re.compile(p) for p in config.get("warn_patterns", [])]
     warn_level = "blocker" if public else "warning"

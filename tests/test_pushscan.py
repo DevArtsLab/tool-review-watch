@@ -83,23 +83,29 @@ class TestFileGate:
 
 
 class TestIdentifiers:
-    def test_absolute_path_warns_on_private(self):
-        findings = scan_diff(make_diff("a.md", ["see /Users/somebody/projects/x"]))
-        assert any(f.kind == "identifier" and f.severity == "warning" for f in findings)
-
-    def test_absolute_path_blocks_when_public(self):
+    def test_absolute_path_blocks_by_default(self):
         diff = make_diff("a.md", ["see /Users/somebody/projects/x"])
-        findings = scan_diff(diff, {"public": True})
+        findings = scan_diff(diff)
         assert any(f.kind == "identifier" and f.severity == "blocker" for f in findings)
+
+    def test_absolute_path_warns_when_explicitly_private(self):
+        diff = make_diff("a.md", ["see /Users/somebody/projects/x"])
+        findings = scan_diff(diff, {"public": False})
+        assert any(f.kind == "identifier" and f.severity == "warning" for f in findings)
 
     def test_extra_block_pattern(self):
         diff = make_diff("a.md", ["internal.acme.example"])
         findings = scan_diff(diff, {"block_patterns": ["acme"]})
         assert any(f.severity == "blocker" and f.kind == "identifier" for f in findings)
 
-    def test_extra_warn_pattern(self):
+    def test_extra_warn_pattern_escalates_by_default(self):
         diff = make_diff("a.md", ["internal.acme.example"])
         findings = scan_diff(diff, {"warn_patterns": ["acme"]})
+        assert any(f.severity == "blocker" and f.kind == "identifier" for f in findings)
+
+    def test_extra_warn_pattern_warns_when_explicitly_private(self):
+        diff = make_diff("a.md", ["internal.acme.example"])
+        findings = scan_diff(diff, {"warn_patterns": ["acme"], "public": False})
         assert any(f.severity == "warning" and f.kind == "identifier" for f in findings)
 
 

@@ -1,10 +1,9 @@
 """Minimal ACP client for a local `devin acp` subprocess.
 
 One bridge per working directory: newline-delimited JSON-RPC over stdio.
-Replies are the concatenated agent_message_chunk session/update payloads.
-session/request_permission is auto-answered with the first allow* option
-in "auto" mode, the first reject* in "readonly" mode; without one the turn
-hangs silently.
+Replies are concatenated agent_message_chunk session/update payloads.
+session/request_permission auto-answers allow* in auto mode, reject*
+in readonly mode; without matching options the request is cancelled.
 """
 
 import contextlib

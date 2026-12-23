@@ -31,12 +31,12 @@ Or run as a launchd agent: add a `launchd/review-watch.plist` template under the
 
 ## Configuration
 
-Settings resolve in order: process environment, repo `.env.local`, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. Falls back to the defaults below.
+Settings resolve in order: process environment, repo `.env.local`, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/`), the repos root to the workspace root, and everything else to the defaults below.
 
 | Env var                        | Default                | Purpose                                                                                                     |
 | ------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `REVIEW_WATCH_ORG`             | required               | Org to scan for open PRs                                                                                    |
-| `REVIEW_WATCH_REPOS_ROOT`      | repo's parent dir      | Where local checkouts live                                                                                  |
+| `REVIEW_WATCH_ORG`             | identity `github.org`  | Org to scan for open PRs                                                                                    |
+| `REVIEW_WATCH_REPOS_ROOT`      | workspace root         | Where local checkouts live                                                                                  |
 | `REVIEW_WATCH_POLL_SECONDS`    | `30`                   | Poll interval                                                                                               |
 | `REVIEW_WATCH_AUTO_CLONE`      | `1`                    | Clone missing repos into the root                                                                           |
 | `REVIEW_WATCH_LOG`             | `INFO`                 | Log level                                                                                                   |
@@ -85,7 +85,7 @@ the wrapper and the deployed hook), per-clone overrides in
 warnings to blockers.
 
 The hook blocks feature-branch pushes without a fresh clean attestation;
-`git push --no-verify` remains the emergency escape. Uncommitted work is never
+Uncommitted work is never
 merged or committed by the gate: with a dirty tree the default-branch merge is
 skipped, the working-tree diff joins the review, and the attestation is marked
 not valid for push until everything is committed and the branch is up to date.
