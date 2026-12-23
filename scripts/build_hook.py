@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Render the self-contained pre-push artifact: hook template plus embedded scanner.
 
-Usage: uv run python scripts/build_hook.py [output-path]   (default: stdout)
+Writes the artifact to stdout; the caller chooses where it lands:
+uv run python scripts/build_hook.py > /path/to/shared-githooks/pre-push && chmod +x ...
 The artifact carries no imports beyond stdlib, so it deploys into any shared
 hooks directory without depending on this checkout at runtime.
 """
@@ -33,13 +34,7 @@ def render() -> str:
 def main() -> int:
     artifact = render()
     compile(artifact, "pre-push", "exec")
-    if len(sys.argv) > 1:
-        out = Path(sys.argv[1])
-        out.write_text(artifact)
-        out.chmod(0o755)
-        print(f"hook artifact written: {out}", file=sys.stderr)
-    else:
-        sys.stdout.write(artifact)
+    sys.stdout.write(artifact)
     return 0
 
 

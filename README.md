@@ -69,7 +69,7 @@ and place it in the lab's shared hooks directory, which every clone already
 uses through `core.hooksPath`:
 
 ```bash
-uv run python scripts/build_hook.py /path/to/shared-githooks/pre-push
+uv run python scripts/build_hook.py > /path/to/shared-githooks/pre-push && chmod +x /path/to/shared-githooks/pre-push
 ```
 
 The artifact embeds the scanner and carries no runtime dependency on this

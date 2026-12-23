@@ -19,7 +19,8 @@ def _build_hook() -> Path:
 
     out = Path(tempfile.mkdtemp()) / "pre-push"
     build = Path(__file__).parent.parent / "scripts" / "build_hook.py"
-    subprocess.run([sys.executable, str(build), str(out)], check=True, capture_output=True)
+    r = subprocess.run([sys.executable, str(build)], check=True, capture_output=True, text=True)
+    out.write_text(r.stdout)
     return out
 
 
