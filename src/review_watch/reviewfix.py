@@ -7,7 +7,6 @@ the fleet pre-push hook verifies; the hook itself never runs agent work.
 import hashlib
 import json
 import logging
-import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -15,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from devin_acp import AcpBridge, AcpError
+from review_watch import fenced_json_blocks
 from review_watch.pushscan import load_scan_config, scan_diff, summarize
 
 log = logging.getLogger("review-fix")
@@ -176,7 +176,7 @@ def _clean_finding(item: object) -> dict | None:
 
 
 def parse_verdict(text: str) -> dict:
-    blocks = re.findall(r"```json\s*\n(.*?)```", text, re.DOTALL)
+    blocks = fenced_json_blocks(text)
     if not blocks:
         raise GateError("review reply had no fenced json verdict block")
     try:

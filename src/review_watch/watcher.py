@@ -9,7 +9,7 @@ from pathlib import Path
 
 from devin_acp import AcpBridge, AcpError
 
-from . import gh
+from . import fenced_json_blocks, gh
 from .state import State
 
 log = logging.getLogger("review-watch")
@@ -113,7 +113,7 @@ def _harvest_instruction(repo: str, number: int, title: str, url: str) -> str:
 
 
 def _harvest_result(reply: str) -> int | None:
-    blocks = re.findall(r"```json\s*\n(.*?)```", reply, re.DOTALL)
+    blocks = fenced_json_blocks(reply)
     if not blocks:
         return None
     try:
