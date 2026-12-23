@@ -2,7 +2,7 @@
 # None required by this project.
 
 # Optional: point to a KEY=VALUE config file.
-# Default lookup walks up to .workspace.json, then reads
+# Default lookup reads .env.local, then walks up to .workspace.json and reads
 # config/projects/tool-review-watch/config/review-watch.env.
 REVIEW_WATCH_CONFIG=
 # Config keys (all optional except REVIEW_WATCH_ORG):

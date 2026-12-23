@@ -57,3 +57,21 @@ def test_pr_keys_excludes_sessions(tmp_path):
     state.mark("a/b#1@auto", 1)
     state.set_session_id("/x", "s")
     assert state.pr_keys() == ["a/b#1@auto"]
+
+
+def test_migrate_ignores_harvest_state():
+    from review_watch.state import State
+
+    st = State.__new__(State)
+    st.data = {
+        "harvest_since": "2026-12-01",
+        "harvest:org/repo#1": {"handled": [1]},
+        "org/repo#2": {"handled": [5]},
+        "sessions": {},
+    }
+    st.save = lambda: None
+    st.migrate("auto")
+    assert st.data["harvest_since"] == "2026-12-01"
+    assert st.data["harvest:org/repo#1"] == {"handled": [1]}
+    assert "org/repo#2" not in st.data
+    assert st.data["org/repo#2@auto"]["handled"] == [5]

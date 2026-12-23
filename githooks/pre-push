@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""pre-push review gate: block feature-branch pushes without a fresh clean review-fix attestation.
+
+Template for scripts/build_hook.py, which embeds pushscan at the marker and emits
+the self-contained artifact deployed to the lab shared hooks directory.
+Bypass for emergencies: git push --no-verify.
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+# __PUSHSOURCE_EMBED__
+
+ZERO = "0" * 40
+DEFAULTS = ("main", "master")
+
+
+def git(*args: str) -> str:
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def git_checked(*args: str) -> tuple[str, str]:
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    return (r.stdout if r.returncode == 0 else "", r.stderr.strip() if r.returncode else "")
+
+
+def main() -> int:
+    git_dir = git("rev-parse", "--git-dir")
+    if not git_dir:
+        return 0
+    git_path = Path(git_dir)
+    if not git_path.is_absolute():
+        git_path = Path.cwd() / git_path
+
+    default = ""
+    for cand in DEFAULTS:
+        if git("rev-parse", "--verify", f"origin/{cand}"):
+            default = cand
+            break
+    if not default:
+        return 0
+    base = git("rev-parse", f"origin/{default}")
+
+    failures = []
+    for line in sys.stdin:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local_sha, remote_ref = parts[1], parts[2]
+        if local_sha == ZERO or not remote_ref.startswith("refs/heads/"):
+            continue
+        branch = remote_ref[len("refs/heads/"):]
+
+        scan_out, scan_err = git_checked("log", "-p", "--format=", f"origin/{default}..{local_sha}")
+        if scan_err:
+            failures.append((branch, f"scan failed ({scan_err}); failing closed"))
+            continue
+        scan = scan_diff(scan_out, load_scan_config(Path.cwd()))
+        scan_blockers, scan_warnings = summarize(scan)
+        for f in scan_warnings:
+            print(f"scan: {f.line()}", file=sys.stderr)
+        if scan_blockers:
+            for f in scan_blockers:
+                print(f"scan: {f.line()}", file=sys.stderr)
+            failures.append((branch, f"content scan found {len(scan_blockers)} blocker(s)"))
+            continue
+        if branch == default:
+            continue
+
+        att_path = git_path / "review-fix" / "attestation.json"
+        att = None
+        try:
+            att = json.loads(att_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            pass
+
+        if not att:
+            failures.append((branch, "no review-fix attestation; run review-fix first"))
+        elif att.get("verdict") != "clean" or not att.get("valid_for_push"):
+            failures.append((branch, "last review-fix run did not finish clean"))
+        elif att.get("head") != local_sha:
+            failures.append((branch, "commits changed since the review; rerun review-fix"))
+        elif base and att.get("base") != base:
+            failures.append((branch, f"origin/{default} moved since the review; rerun review-fix"))
+
+    if not failures:
+        return 0
+    for branch, reason in failures:
+        print(f"review gate: {branch}: {reason}", file=sys.stderr)
+    print("review gate: push blocked; use --no-verify only for emergencies", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

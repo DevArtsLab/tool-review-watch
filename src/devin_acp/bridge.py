@@ -10,7 +10,9 @@ hangs silently.
 import contextlib
 import itertools
 import json
+import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -22,6 +24,17 @@ class AcpError(Exception):
     pass
 
 
+_SECRET_RE = re.compile(
+    r"(?i)(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|PRIVATE_KEY|"
+    r"CREDENTIALS?|ACCESS_KEY|SESSION_KEY)(_|$)"
+)
+
+
+def _child_env() -> dict:
+    keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
+    return {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+
+
 def _devin_bin() -> str:
     return shutil.which("devin") or str(Path.home() / ".local/bin/devin")
 
@@ -29,18 +42,32 @@ def _devin_bin() -> str:
 class AcpBridge:
     PERMISSION_MODES = ("auto", "readonly")
 
-    def __init__(self, cwd: str, permission_mode: str = "auto", client_name: str = "review-watch"):
+    AGENT_TYPES = (None, "review")
+
+    def __init__(
+        self,
+        cwd: str,
+        permission_mode: str = "auto",
+        client_name: str = "review-watch",
+        agent_type: str | None = None,
+    ):
         if permission_mode not in self.PERMISSION_MODES:
             raise ValueError(f"unknown permission_mode: {permission_mode!r}")
+        if agent_type not in self.AGENT_TYPES:
+            raise ValueError(f"unknown agent_type: {agent_type!r}")
         self.cwd = cwd
+        argv = [_devin_bin(), "acp"]
+        if agent_type:
+            argv += ["--agent-type", agent_type]
         self.proc = subprocess.Popen(
-            [_devin_bin(), "acp"],
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
             cwd=cwd,
+            env=_child_env(),
         )
         self.session_id: str | None = None
         self.alive = True
@@ -105,10 +132,12 @@ class AcpBridge:
         rid, method, params = msg["id"], msg["method"], msg.get("params", {})
         if method == "session/request_permission":
             options = params.get("options", [])
-            kinds = ("allow",) if self.permission_mode != "readonly" else ("reject",)
+            readonly = self.permission_mode == "readonly"
+            kinds = ("reject",) if readonly else ("allow",)
+            fallback = None if readonly else (options[0] if options else None)
             chosen = next(
                 (o for o in options if str(o.get("kind", "")).startswith(kinds)),
-                options[0] if options else None,
+                fallback,
             )
             result = (
                 {"outcome": {"outcome": "selected", "optionId": chosen["optionId"]}}
@@ -176,9 +205,7 @@ class AcpBridge:
                 msg = q.get(timeout=0.25)
                 self._drain_events(chunks)
                 if "error" in msg:
-                    raise AcpError(
-                        f"prompt: {msg['error'].get('message', msg['error'])}"
-                    ) from None
+                    raise AcpError(f"prompt: {msg['error'].get('message', msg['error'])}") from None
                 return "".join(chunks).strip()
             except queue.Empty:
                 if not self.alive:

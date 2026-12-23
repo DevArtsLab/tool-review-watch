@@ -19,6 +19,7 @@ dependencies = []
 
 [project.scripts]
 review-watch = "review_watch.__main__:main"
+review-fix = "review_watch.reviewfix_cli:main"
 
 [dependency-groups]
 dev = [
