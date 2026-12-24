@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -22,6 +23,11 @@ def main() -> int:
         help=f"review-fix iterations before escalating (default: {MAX_ROUNDS})",
     )
     parser.add_argument("--dry-run", action="store_true", help="inspect and report only")
+    parser.add_argument(
+        "--model",
+        default=os.getenv("REVIEW_FIX_MODEL"),
+        help="model for review and fix sessions (env: REVIEW_FIX_MODEL)",
+    )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -34,6 +40,7 @@ def main() -> int:
             Path(args.repo),
             max_rounds=args.max_rounds,
             dry_run=args.dry_run,
+            model=args.model,
         )
     except GateError as e:
         print(f"review-fix: {e}", file=sys.stderr)

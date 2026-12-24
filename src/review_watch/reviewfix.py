@@ -7,8 +7,13 @@ the fleet pre-push hook verifies; the hook itself never runs agent work.
 import hashlib
 import json
 import logging
+import os
+import sqlite3
 import subprocess
+import sys
+import threading
 import time
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,6 +50,7 @@ class GitState:
     git_dir: Path
     branch: str
     default: str
+    default_ref: str
     head: str
     base: str
     behind: int
@@ -72,6 +78,173 @@ def _out(repo: Path, *args: str) -> str:
     return _git(repo, *args).stdout.strip()
 
 
+REMOTE_TIMEOUT = 10
+FETCH_TIMEOUT = 60
+
+
+def _remote(
+    repo: Path, *args: str, timeout: float = REMOTE_TIMEOUT
+) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _remote_head(repo: Path) -> str:
+    r = _remote(repo, "ls-remote", "--symref", "origin", "HEAD")
+    if r is None or r.returncode != 0:
+        return ""
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if (
+            len(parts) == 3
+            and parts[0] == "ref:"
+            and parts[2] == "HEAD"
+            and parts[1].startswith("refs/heads/")
+        ):
+            return parts[1][len("refs/heads/"):]
+    return ""
+
+
+def _remote_default(repo: Path) -> str:
+    candidates = []
+    r = _git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False)
+    head = r.stdout.strip()
+    if r.returncode == 0 and head.startswith("origin/"):
+        candidates.append(head[len("origin/"):])
+    candidates.extend(c for c in DEFAULT_BRANCHES if c not in candidates)
+    for cand in candidates:
+        if (
+            _git(
+                repo,
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{cand}^{{commit}}",
+                check=False,
+            ).returncode
+            == 0
+        ):
+            return cand
+    discovered = _remote_head(repo)
+    if discovered:
+        _remote(repo, "fetch", "origin", discovered, timeout=FETCH_TIMEOUT)
+        if (
+            _git(
+                repo,
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{discovered}^{{commit}}",
+                check=False,
+            ).returncode
+            == 0
+        ):
+            return discovered
+    return ""
+
+
+def _local_default(repo: Path) -> str:
+    for cand in DEFAULT_BRANCHES:
+        ref = f"refs/heads/{cand}^{{commit}}"
+        if _git(repo, "rev-parse", "--verify", ref, check=False).returncode == 0:
+            return cand
+    return ""
+
+
+def _default_ref(repo: Path) -> tuple[str, str]:
+    default = _remote_default(repo)
+    if default:
+        return default, f"refs/remotes/origin/{default}"
+    default = _local_default(repo)
+    if default:
+        return default, f"refs/heads/{default}"
+    return "", ""
+
+
+def _workspace_root(repo: Path) -> Path | None:
+    for parent in (repo, *repo.parents):
+        if (parent / ".workspace.json").exists():
+            return parent
+    return None
+
+
+def _checkout_is_released(root: Path) -> bool:
+    head = _git(root, "rev-parse", "HEAD", check=False).stdout.strip()
+    released = ""
+    default = _remote_default(root)
+    if default:
+        released = _git(
+            root,
+            "rev-parse",
+            "--verify",
+            f"refs/remotes/origin/{default}^{{commit}}",
+            check=False,
+        ).stdout.strip()
+    if not head or not released or head != released:
+        return False
+    dirty = _git(
+        root,
+        "status",
+        "--porcelain",
+        "--",
+        "githooks/pre-push",
+        "src/review_watch/pushscan.py",
+        "scripts/build_hook.py",
+        check=False,
+    ).stdout.strip()
+    return not dirty
+
+
+def refresh_hook_artifact(repo: Path) -> None:
+    ws = _workspace_root(repo)
+    if not ws:
+        return
+    artifact = ws / "scripts" / "githooks" / "pre-push"
+    if not artifact.exists():
+        return
+    root = Path(__file__).resolve().parents[2]
+    builder = root / "scripts" / "build_hook.py"
+    if not builder.exists():
+        return
+    if not _checkout_is_released(root):
+        log.info(
+            "skipping pre-push artifact rebuild; %s is not at pushed origin/HEAD", root
+        )
+        return
+    try:
+        r = subprocess.run(
+            [sys.executable, str(builder)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("pre-push artifact rebuild failed: %s", e)
+        return
+    if r.returncode != 0:
+        log.warning("pre-push artifact rebuild failed: %s", r.stderr.strip())
+        return
+    tmp = artifact.parent / (artifact.name + ".tmp")
+    try:
+        if r.stdout.encode() == artifact.read_bytes():
+            return
+        tmp.write_text(r.stdout)
+        tmp.chmod(artifact.stat().st_mode | 0o111)
+        tmp.replace(artifact)
+    except OSError as e:
+        log.warning("could not deploy pre-push artifact at %s: %s", artifact, e)
+        with suppress(OSError):
+            tmp.unlink()
+        return
+    log.info("rebuilt deployed pre-push artifact at %s", artifact)
+
+
 def inspect_repo(repo: Path) -> GitState:
     repo = repo.resolve()
     git_dir = Path(_out(repo, "rev-parse", "--git-dir"))
@@ -80,20 +253,15 @@ def inspect_repo(repo: Path) -> GitState:
     branch = _out(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if branch == "HEAD":
         raise GateError("detached HEAD; check out a feature branch first")
-    default = ""
-    r = _git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False)
-    if r.returncode == 0 and r.stdout.strip().startswith("origin/"):
-        default = r.stdout.strip()[len("origin/"):]
-    else:
-        for cand in DEFAULT_BRANCHES:
-            if _git(repo, "rev-parse", "--verify", f"origin/{cand}", check=False).returncode == 0:
-                default = cand
-                break
+    default, default_ref = _default_ref(repo)
     if not default:
-        raise GateError("no origin default branch found; push an initial main or master first")
+        raise GateError(
+            "no local or remote default branch found; "
+            "fetch a main/master branch or set origin HEAD first"
+        )
     head = _out(repo, "rev-parse", "HEAD")
-    base = _out(repo, "rev-parse", f"origin/{default}")
-    behind_s = _out(repo, "rev-list", "--count", f"HEAD..origin/{default}")
+    base = _out(repo, "rev-parse", f"{default_ref}^{{commit}}")
+    behind_s = _out(repo, "rev-list", "--count", f"HEAD..{default_ref}")
     porcelain = _git(repo, "status", "--porcelain=v1").stdout.splitlines()
     dirty = any(not line.startswith("??") for line in porcelain)
     untracked = sum(1 for line in porcelain if line.startswith("??"))
@@ -102,6 +270,7 @@ def inspect_repo(repo: Path) -> GitState:
         git_dir=git_dir,
         branch=branch,
         default=default,
+        default_ref=default_ref,
         head=head,
         base=base,
         behind=int(behind_s),
@@ -111,7 +280,8 @@ def inspect_repo(repo: Path) -> GitState:
 
 
 def sync_default(state: GitState) -> GitState:
-    _git(state.repo, "fetch", "origin", state.default)
+    if not state.default_ref.startswith("refs/heads/"):
+        _remote(state.repo, "fetch", "origin", state.default, timeout=FETCH_TIMEOUT)
     state = inspect_repo(state.repo)
     if state.behind == 0:
         state.synced = True
@@ -119,23 +289,23 @@ def sync_default(state: GitState) -> GitState:
     if state.dirty:
         log.info(
             "working tree has uncommitted changes; skipping %s merge (branch is %d behind)",
-            state.default,
+            state.default_ref,
             state.behind,
         )
         return state
-    log.info("merging origin/%s into %s (%d behind)", state.default, state.branch, state.behind)
+    log.info("merging %s into %s (%d behind)", state.default_ref, state.branch, state.behind)
     r = _git(
         state.repo,
         "merge",
         "--no-edit",
         "--no-ff",
-        f"origin/{state.default}",
+        state.default_ref,
         check=False,
     )
     if r.returncode != 0:
         _git(state.repo, "merge", "--abort", check=False)
         raise GateError(
-            f"merge of origin/{state.default} conflicts; resolve it in a session, "
+            f"merge of {state.default_ref} conflicts; resolve it in a session, "
             "commit, then rerun review-fix"
         )
     merged = inspect_repo(state.repo)
@@ -143,16 +313,29 @@ def sync_default(state: GitState) -> GitState:
     return merged
 
 
+def _remote_branch_ref(state: GitState) -> str:
+    for ref in ("@{upstream}", f"refs/remotes/origin/{state.branch}"):
+        if (
+            _git(state.repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False).returncode
+            == 0
+        ):
+            return ref
+    return ""
+
+
 def scan_payload(state: GitState) -> str:
-    history = _git(state.repo, "log", "-p", "--format=", f"origin/{state.default}..HEAD").stdout
-    working = _git(state.repo, "diff", "HEAD").stdout if state.dirty else ""
+    scan_base = _remote_branch_ref(state) or state.default_ref
+    history = _git(
+        state.repo, "log", "-p", "--cc", "--no-renames", "--format=", f"{scan_base}..HEAD"
+    ).stdout
+    working = _git(state.repo, "diff", "--no-renames", "HEAD").stdout if state.dirty else ""
     if history and working:
         return history + "\n" + working
     return history or working
 
 
 def diff_payload(state: GitState) -> tuple[str, str]:
-    committed = _git(state.repo, "diff", f"origin/{state.default}...HEAD").stdout
+    committed = _git(state.repo, "diff", f"{state.default_ref}...HEAD").stdout
     working = _git(state.repo, "diff", "HEAD").stdout if state.dirty else ""
     payload = committed
     if working:
@@ -198,7 +381,7 @@ def review_prompt(state: GitState, payload: str) -> str:
         "never flag behavior the repo's own rules or skills explicitly endorse, and do flag "
         "violations of them even when the code would look fine by generic standards.",
         f"Review the pending changes on branch {state.branch} in this repository.",
-        f"The diff is everything versus origin/{state.default}"
+        f"The diff is everything versus {state.default_ref}"
         + (" plus uncommitted working-tree changes" if state.dirty else "")
         + ".",
     ]
@@ -221,7 +404,7 @@ def review_prompt(state: GitState, payload: str) -> str:
     else:
         parts += [
             "The diff is too large to inline. Produce it yourself with these exact commands:",
-            f"git diff origin/{state.default}...HEAD",
+            f"git diff {state.default_ref}...HEAD",
         ]
         if state.dirty:
             parts.append("git diff HEAD")
@@ -262,6 +445,61 @@ End your reply with exactly one fenced json block, no text after it:
 ```"""
 
 
+def _unhide_once(db: Path, session_id: str) -> bool | None:
+    with closing(sqlite3.connect(db, timeout=2)) as con:
+        columns = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
+        if not {"id", "hidden"} <= columns:
+            log.warning(
+                "sessions.db sessions schema is unexpected (columns=%s); "
+                "cannot unhide session %s",
+                sorted(columns),
+                session_id,
+            )
+            return None
+        cur = con.execute("UPDATE sessions SET hidden=0 WHERE id=?", (session_id,))
+        con.commit()
+        return cur.rowcount > 0
+
+
+def _unhide_session(
+    session_id: str | None,
+    db: Path | None = None,
+    attempts: int = 4,
+    delay: float = 0.5,
+    warn_missing: bool = True,
+) -> None:
+    if not session_id:
+        return
+    # sessions.db is a private CLI format; the update is best-effort and schema-drift tolerant
+    db = db or Path.home() / ".local/share/devin/cli/sessions.db"
+    if not db.exists():
+        return
+    missing = False
+    last_error: sqlite3.Error | None = None
+    for attempt in range(attempts):
+        try:
+            result = _unhide_once(db, session_id)
+        except sqlite3.Error as e:
+            missing = False
+            last_error = e
+        else:
+            if result is not False:
+                return
+            missing = True
+            last_error = None
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    if last_error is not None:
+        log.warning("could not unhide session %s: %s", session_id, last_error)
+    if missing and warn_missing:
+        log.warning("session %s not found in sessions.db", session_id)
+
+
+def _unhide_background(session_id: str | None) -> None:
+    with suppress(Exception):
+        _unhide_session(session_id, attempts=150, delay=2.0)
+
+
 @dataclass
 class Attestation:
     head: str
@@ -273,6 +511,8 @@ class Attestation:
     valid_for_push: bool
     timestamp: str
     run_dir: str
+    sessions: dict
+    base_ref: str = ""
 
     def to_json(self) -> str:
         return json.dumps(self.__dict__, indent=2) + "\n"
@@ -324,8 +564,10 @@ def run_gate(
     max_rounds: int = MAX_ROUNDS,
     dry_run: bool = False,
     bridge_factory=None,
+    model: str | None = None,
 ) -> int:
     state = inspect_repo(repo)
+    refresh_hook_artifact(state.repo)
     if state.on_default:
         raise GateError(f"on the default branch {state.branch}; switch to a feature branch")
     if not dry_run:
@@ -333,7 +575,7 @@ def run_gate(
     was_synced = state.synced
     payload, diff_hash = diff_payload(state)
     if not payload.strip():
-        log.info("nothing to review: no diff versus origin/%s", state.default)
+        log.info("nothing to review: no diff versus %s", state.default_ref)
         return 0
 
     scan = scan_diff(scan_payload(state), load_scan_config(state.repo))
@@ -359,45 +601,70 @@ def run_gate(
     run_dir = _run_dir(state.git_dir)
     factory = bridge_factory or (lambda cwd, **kw: AcpBridge(str(cwd), **kw))
     findings: list[dict] = []
+    sessions: dict[str, list[str | None]] = {"review": [], "fix": []}
     rounds = 0
     verdict = ""
     started = time.time()
+    reviewer = None
+    fixer = None
 
-    for round_no in range(1, max_rounds + 1):
-        rounds = round_no
-        log.info("round %d/%d: reviewing", round_no, max_rounds)
-        reviewer = factory(state.repo, permission_mode="readonly", agent_type="review")
+    def _spawn(kind: str, **kw):
+        bridge = factory(state.repo, model=model, **kw)
         try:
-            reviewer.new_session()
-            reply = reviewer.prompt(review_prompt(state, payload), timeout=1800)
-        except AcpError as e:
-            raise GateError(f"review session failed: {e}") from None
-        finally:
-            reviewer.close()
-        (run_dir / f"round-{round_no}-review.md").write_text(reply)
-        result = parse_verdict(reply)
-        verdict = result["verdict"]
-        findings = result["findings"]
-        if verdict == "clean":
-            break
-        log.info("round %d: %d findings", round_no, len(findings))
-        if round_no == max_rounds:
-            break
+            bridge.new_session()
+        except Exception:
+            bridge.close()
+            raise
+        sid = getattr(bridge, "session_id", None)
+        sessions[kind].append(sid)
+        _unhide_session(sid, warn_missing=False)
+        threading.Thread(target=_unhide_background, args=(sid,), daemon=True).start()
+        return bridge
 
-        log.info("round %d: fixing", round_no)
-        fixer = factory(state.repo, permission_mode="auto")
+    try:
+        for round_no in range(1, max_rounds + 1):
+            rounds = round_no
+            log.info("round %d/%d: reviewing", round_no, max_rounds)
+            if reviewer is None or not getattr(reviewer, "alive", True):
+                if reviewer is not None:
+                    reviewer.close()
+                reviewer = _spawn("review", permission_mode="readonly", agent_type="review")
+            try:
+                reply = reviewer.prompt(review_prompt(state, payload), timeout=1800)
+            except AcpError as e:
+                raise GateError(f"review session failed: {e}") from None
+            (run_dir / f"round-{round_no}-review.md").write_text(reply)
+            result = parse_verdict(reply)
+            verdict = result["verdict"]
+            findings = result["findings"]
+            if verdict == "clean":
+                break
+            log.info("round %d: %d findings", round_no, len(findings))
+            if round_no == max_rounds:
+                break
+
+            log.info("round %d: fixing", round_no)
+            if fixer is None or not getattr(fixer, "alive", True):
+                if fixer is not None:
+                    fixer.close()
+                fixer = _spawn("fix", permission_mode="auto")
+            try:
+                fix_reply = fixer.prompt(fix_prompt(findings, round_no), timeout=2400)
+            except AcpError as e:
+                raise GateError(f"fix session failed: {e}") from None
+            (run_dir / f"round-{round_no}-fix.md").write_text(fix_reply)
+
+            state = inspect_repo(state.repo)
+            state.synced = was_synced
+            payload, diff_hash = diff_payload(state)
+    finally:
+        for bridge in (reviewer, fixer):
+            if bridge is not None:
+                bridge.close()
         try:
-            fixer.new_session()
-            fix_reply = fixer.prompt(fix_prompt(findings, round_no), timeout=2400)
-        except AcpError as e:
-            raise GateError(f"fix session failed: {e}") from None
-        finally:
-            fixer.close()
-        (run_dir / f"round-{round_no}-fix.md").write_text(fix_reply)
-
-        state = inspect_repo(state.repo)
-        state.synced = was_synced
-        payload, diff_hash = diff_payload(state)
+            (run_dir / "sessions.json").write_text(json.dumps(sessions, indent=2) + "\n")
+        except OSError as e:
+            log.warning("could not write %s: %s", run_dir / "sessions.json", e)
 
     elapsed = time.time() - started
     summary = {
@@ -429,6 +696,8 @@ def run_gate(
         valid_for_push=valid_for_push,
         timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         run_dir=str(run_dir),
+        sessions=sessions,
+        base_ref=state.default_ref,
     )
     path = write_attestation(state.git_dir, att)
     if valid_for_push:

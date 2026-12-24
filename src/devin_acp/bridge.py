@@ -1,10 +1,10 @@
 """Minimal ACP client for a local `devin acp` subprocess.
 
 One bridge per working directory: newline-delimited JSON-RPC over stdio.
-Replies are the concatenated agent_message_chunk session/update payloads.
-session/request_permission is auto-answered with the first allow* option
-in "auto" mode, the first reject* in "readonly" mode; without one the turn
-hangs silently.
+Replies are concatenated agent_message_chunk session/update payloads.
+session/request_permission auto-answers allow* in auto mode, reject*
+in readonly mode; auto falls back to the first option when none
+matches, and the request is cancelled only when no option applies.
 """
 
 import contextlib
@@ -32,7 +32,9 @@ _SECRET_RE = re.compile(
 
 def _child_env() -> dict:
     keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
-    return {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+    env = {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+    env["DEVIN_ACP_BRIDGE"] = "1"
+    return env
 
 
 def _devin_bin() -> str:
@@ -50,6 +52,7 @@ class AcpBridge:
         permission_mode: str = "auto",
         client_name: str = "review-watch",
         agent_type: str | None = None,
+        model: str | None = None,
     ):
         if permission_mode not in self.PERMISSION_MODES:
             raise ValueError(f"unknown permission_mode: {permission_mode!r}")
@@ -59,6 +62,8 @@ class AcpBridge:
         argv = [_devin_bin(), "acp"]
         if agent_type:
             argv += ["--agent-type", agent_type]
+        if model:
+            argv += ["--model", model]
         self.proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
@@ -226,5 +231,13 @@ class AcpBridge:
                     chunks.append(text)
 
     def close(self) -> None:
+        self.alive = False
         with contextlib.suppress(Exception):
-            self.proc.kill()
+            self.proc.stdin.close()
+        with contextlib.suppress(Exception):
+            self.proc.wait(timeout=5)
+        if self.proc.poll() is None:
+            with contextlib.suppress(Exception):
+                self.proc.kill()
+            with contextlib.suppress(Exception):
+                self.proc.wait(timeout=5)

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import subprocess
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from .state import State
 log = logging.getLogger("review-watch")
 
 _BATCH = 15
+_DEFAULT_BRANCHES = ("main", "master")
 _TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 _HIDDEN = re.compile(r"```.*?```|`[^`\n]*`|<!--.*?-->", re.S)
@@ -140,6 +142,41 @@ def _instruction(repo: str, number: int, branch: str, comments: list) -> str:
     )
 
 
+def _git(repo: Path, *args: str, timeout: int = 30) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
+    """Delete one local branch whose tip matches its merged PR head.
+
+    Squash merges defeat git cherry patch-equivalence, so the safe identity
+    test is the PR head sha itself: every commit on the branch went through
+    the merged PR. Worktree-safe: no checkout or pull, and git refuses to
+    delete a branch checked out in any worktree.
+    """
+    if not branch or not merged_head:
+        return False
+    if branch in _DEFAULT_BRANCHES:
+        return False
+    if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD").strip():
+        return False
+    tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+    if not tip or tip != merged_head:
+        return False
+    _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
+    return bool(_git(cwd, "branch", "-D", branch))
+
+
 class Watcher:
     def __init__(
         self,
@@ -152,6 +189,7 @@ class Watcher:
         permission_mode: str = "auto",
         lessons_repo: str = "agent-skills",
         harvest: bool = True,
+        model: str | None = None,
     ):
         self.org = org
         self.repos_root = repos_root
@@ -162,6 +200,7 @@ class Watcher:
         self.permission_mode = permission_mode
         self.lessons_repo = lessons_repo
         self.harvest = harvest
+        self.model = model
         self._bridges: dict[str, AcpBridge] = {}
 
     def _bridge(self, cwd: Path) -> AcpBridge:
@@ -169,7 +208,7 @@ class Watcher:
         bridge = self._bridges.get(key)
         if bridge and bridge.alive:
             return bridge
-        bridge = AcpBridge(key, permission_mode=self.permission_mode)
+        bridge = AcpBridge(key, permission_mode=self.permission_mode, model=self.model)
         cached = self.state.session_id(key)
         try:
             if cached:
@@ -238,6 +277,15 @@ class Watcher:
             merged_at = pr.get("mergedAt") or ""
             if merged_at < since:
                 continue
+            clone = self.repos_root / repo.split("/", 1)[1]
+            if clone.is_dir() and not self.dry_run:
+                try:
+                    if sweep_merged_branch(
+                        clone, pr.get("headRefName") or "", pr.get("headRefOid") or ""
+                    ):
+                        log.info("swept merged branch %s in %s", pr.get("headRefName"), clone)
+                except Exception as e:
+                    log.warning("sweep failed for %s: %s", clone, e)
             key = f"harvest:{repo}#{pr['number']}"
             if self.state.handled(key, pr["number"]):
                 if not blocked:

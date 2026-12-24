@@ -133,6 +133,8 @@ query($q: String!, $cursor: String) {
         title
         url
         mergedAt
+        headRefName
+        headRefOid
         repository { nameWithOwner }
       }
     }

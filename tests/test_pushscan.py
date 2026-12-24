@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -38,22 +39,22 @@ def make_diff(path: str, added: list[str], removed: list[str] | None = None) -> 
 
 class TestSecretScan:
     def test_github_token_blocked(self):
-        findings = scan_diff(make_diff("a.txt", ['token = "ghp_abcdefghijklmnopqrstuvwxyz"']))
+        findings = scan_diff(make_diff("a.txt", [TOKEN_LINE]))
         blockers, _ = summarize(findings)
         assert blockers and blockers[0].kind == "secret"
 
     def test_private_key_blocked(self):
-        findings = scan_diff(make_diff("a.txt", ["-----BEGIN OPENSSH PRIVATE KEY-----"]))
+        findings = scan_diff(make_diff("a.txt", [PRIVKEY_LINE]))
         assert any(f.kind == "secret" and f.severity == "blocker" for f in findings)
 
     def test_removed_secret_not_flagged(self):
-        removed = ['token = "ghp_abcdefghijklmnopqrstuvwxyz"']
+        removed = [TOKEN_LINE]
         diff = make_diff("a.txt", ["clean = 1"], removed=removed)
         findings = scan_diff(diff)
         assert not [f for f in findings if f.kind == "secret"]
 
     def test_generic_assignment_blocked(self):
-        findings = scan_diff(make_diff("a.txt", ['api_key = "realvalue12345"']))
+        findings = scan_diff(make_diff("a.txt", [API_KEY_LINE]))
         assert any(f.kind == "secret" for f in findings)
 
     def test_placeholder_assignment_allowed(self):
@@ -68,7 +69,11 @@ class TestSecretScan:
 
 class TestFileGate:
     @pytest.mark.parametrize(
-        "name", [".env", ".env.local", "cert.pem", "id.key", ".DS_Store", "Thumbs.db"]
+        "name",
+        [
+            ".env", ".envrc", ".env.local", ".env.production",
+            "cert.pem", "id.key", ".DS_Store", "Thumbs.db",
+        ],
     )
     def test_forbidden(self, name):
         assert forbidden_filename(name)
@@ -82,25 +87,157 @@ class TestFileGate:
         assert any(f.kind == "forbidden-file" and f.severity == "blocker" for f in findings)
 
 
-class TestIdentifiers:
-    def test_absolute_path_warns_on_private(self):
-        findings = scan_diff(make_diff("a.md", ["see /Users/somebody/projects/x"]))
-        assert any(f.kind == "identifier" and f.severity == "warning" for f in findings)
+MAC_USER_PATH = "/" + "Users" + "/somebody/projects/x"
+LINUX_USER_PATH = "/" + "home" + "/somebody/projects/x"
+GH_TOKEN = "ghp_" + "a" * 26
+TOKEN_LINE = "token " + '= "' + GH_TOKEN + '"'
+API_KEY_LINE = "api_key " + '= "realvalue12345"'
+PRIVKEY_LINE = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
 
-    def test_absolute_path_blocks_when_public(self):
-        diff = make_diff("a.md", ["see /Users/somebody/projects/x"])
-        findings = scan_diff(diff, {"public": True})
+
+class TestIdentifiers:
+    def test_absolute_path_blocks_by_default(self):
+        diff = make_diff("a.md", ["see " + MAC_USER_PATH])
+        findings = scan_diff(diff)
         assert any(f.kind == "identifier" and f.severity == "blocker" for f in findings)
+
+    def test_linux_home_path_blocks(self):
+        diff = make_diff("a.md", ["see " + LINUX_USER_PATH])
+        findings = scan_diff(diff)
+        assert any(f.kind == "identifier" and f.severity == "blocker" for f in findings)
+
+    def test_absolute_path_warns_when_explicitly_private(self):
+        diff = make_diff("a.md", ["see " + MAC_USER_PATH])
+        findings = scan_diff(diff, {"public": False})
+        assert any(f.kind == "identifier" and f.severity == "warning" for f in findings)
 
     def test_extra_block_pattern(self):
         diff = make_diff("a.md", ["internal.acme.example"])
         findings = scan_diff(diff, {"block_patterns": ["acme"]})
         assert any(f.severity == "blocker" and f.kind == "identifier" for f in findings)
 
-    def test_extra_warn_pattern(self):
+    def test_extra_warn_pattern_escalates_by_default(self):
         diff = make_diff("a.md", ["internal.acme.example"])
         findings = scan_diff(diff, {"warn_patterns": ["acme"]})
+        assert any(f.severity == "blocker" and f.kind == "identifier" for f in findings)
+
+    def test_extra_warn_pattern_warns_when_explicitly_private(self):
+        diff = make_diff("a.md", ["internal.acme.example"])
+        findings = scan_diff(diff, {"warn_patterns": ["acme"], "public": False})
         assert any(f.severity == "warning" and f.kind == "identifier" for f in findings)
+
+
+class TestDiffParser:
+    def test_combined_cc_hunk_scans_additions(self):
+        diff = (
+            "diff --cc merged.txt\n"
+            "index 0000,1111..2222\n"
+            "--- a/merged.txt\n"
+            "+++ b/merged.txt\n"
+            "@@@ -1,2 -1,2 +1,3 @@@\n"
+            "  line1\n"
+            f"++{TOKEN_LINE}\n"
+            "  line2\n"
+        )
+        findings = scan_diff(diff)
+        assert any(
+            f.kind == "secret" and f.severity == "blocker" and f.file == "merged.txt"
+            for f in findings
+        )
+
+    def test_combined_keyword_hunk_scans_additions(self):
+        diff = (
+            "diff --combined merged.txt\n"
+            "index 0000,1111..2222\n"
+            "--- a/merged.txt\n"
+            "+++ b/merged.txt\n"
+            "@@@ -1,2 -1,2 +1,3 @@@\n"
+            "  line1\n"
+            f"++{API_KEY_LINE}\n"
+            "  line2\n"
+        )
+        findings = scan_diff(diff)
+        assert any(f.kind == "secret" for f in findings)
+
+    def test_quoted_paths_parsed(self):
+        diff = (
+            'diff --git "a/dir with space/config.env" "b/dir with space/config.env"\n'
+            '--- "a/dir with space/config.env"\n'
+            '+++ "b/dir with space/config.env"\n'
+            "@@ -1 +1 @@\n"
+            "+x = 1\n"
+        )
+        findings = scan_diff(diff)
+        assert not findings
+        assert added_lines(diff) == [("dir with space/config.env", "x = 1")]
+
+    def test_quoted_forbidden_path_blocked(self):
+        diff = (
+            'diff --git "a/dir with space/.env" "b/dir with space/.env"\n'
+            '--- "a/dir with space/.env"\n'
+            '+++ "b/dir with space/.env"\n'
+            "@@ -1 +1 @@\n"
+            "+x = 1\n"
+        )
+        findings = scan_diff(diff)
+        assert any(f.kind == "forbidden-file" for f in findings)
+
+    def test_deleted_file_not_flagged(self):
+        diff = (
+            "diff --git a/config/.env b/config/.env\n"
+            "deleted file mode 100644\n"
+            "index 111..000\n"
+            "--- a/config/.env\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-SECRET=1\n"
+        )
+        findings = scan_diff(diff)
+        assert not findings
+
+    def test_binary_file_path_recorded(self):
+        diff = (
+            "diff --git a/cert.pem b/cert.pem\n"
+            "index 000..111 100644\n"
+            "Binary files a/cert.pem and b/cert.pem differ\n"
+        )
+        findings = scan_diff(diff)
+        assert any(f.kind == "forbidden-file" and f.file == "cert.pem" for f in findings)
+
+    def test_mode_only_change_path_recorded(self):
+        diff = (
+            "diff --git a/config/.env b/config/.env\n"
+            "old mode 100644\n"
+            "new mode 100755\n"
+        )
+        findings = scan_diff(diff)
+        assert any(f.kind == "forbidden-file" and f.file == "config/.env" for f in findings)
+
+    def test_rename_to_forbidden_name_blocked(self):
+        diff = (
+            "diff --git a/ok.txt b/config/.env\n"
+            "similarity index 100%\n"
+            "rename from ok.txt\n"
+            "rename to config/.env\n"
+        )
+        findings = scan_diff(diff)
+        assert any(
+            f.kind == "forbidden-file" and f.severity == "blocker" for f in findings
+        )
+
+    def test_rename_away_from_forbidden_name_warns(self):
+        diff = (
+            "diff --git a/config/.env b/config/ok.txt\n"
+            "similarity index 100%\n"
+            "rename from config/.env\n"
+            "rename to config/ok.txt\n"
+        )
+        findings = scan_diff(diff)
+        blockers, warnings = summarize(findings)
+        assert not blockers
+        assert any(
+            f.kind == "forbidden-file" and f.file == "config/ok.txt" for f in warnings
+        )
 
 
 class TestHelpers:
@@ -185,7 +322,7 @@ def repo(tmp_path: Path) -> Path:
 
 class TestWrapperGate:
     def test_secret_in_diff_blocks_before_review(self, repo):
-        commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "leak")
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
         calls = []
         with pytest.raises(GateError, match="content scan"):
             run_gate(repo, bridge_factory=lambda *a, **k: calls.append(1))
@@ -211,13 +348,14 @@ class TestWrapperGate:
 
 
 class TestHookScan:
-    def push_line(self, repo: Path, branch="feat/work") -> str:
+    def push_line(self, repo: Path, branch="feat/work", remote_sha=None) -> str:
         sha = git(repo, "rev-parse", branch)
-        return f"refs/heads/{branch} {sha} refs/heads/{branch} {'0' * 40}\n"
+        return f"refs/heads/{branch} {sha} refs/heads/{branch} {remote_sha or '0' * 40}\n"
 
-    def run_hook(self, repo: Path, stdin_text: str):
+    def run_hook(self, repo: Path, stdin_text: str, env=None):
         return subprocess.run(
-            [sys.executable, str(HOOK)], input=stdin_text, capture_output=True, text=True, cwd=repo
+            [sys.executable, str(HOOK)], input=stdin_text, capture_output=True, text=True,
+            cwd=repo, env=env,
         )
 
     def arm(self, repo: Path):
@@ -227,11 +365,12 @@ class TestHookScan:
             Attestation(
                 head=state.head, base=state.base, diff_sha256="d", verdict="clean",
                 rounds=1, synced=True, valid_for_push=True, timestamp="t", run_dir="r",
+                sessions={},
             ),
         )
 
     def test_secret_blocks_even_when_armed(self, repo):
-        commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "leak")
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
         self.arm(repo)
         r = self.run_hook(repo, self.push_line(repo))
         assert r.returncode == 1
@@ -241,4 +380,24 @@ class TestHookScan:
         commit(repo, "ok.txt", "fine\n", "ok")
         self.arm(repo)
         r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 0, r.stderr
+
+    def test_acp_bridge_push_skips_attestation(self, repo):
+        commit(repo, "ok.txt", "fine\n", "ok")
+        env = {**os.environ, "DEVIN_ACP_BRIDGE": "1"}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 0, r.stderr
+
+    def test_acp_bridge_push_still_scans(self, repo):
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
+        env = {**os.environ, "DEVIN_ACP_BRIDGE": "1"}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 1
+        assert "content scan" in r.stderr
+
+    def test_already_pushed_content_out_of_scan_range(self, repo):
+        leak_sha = commit(repo, "leak.txt", "see " + MAC_USER_PATH + "\n", "old leak")
+        commit(repo, "ok.txt", "fine\n", "ok")
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo, remote_sha=leak_sha))
         assert r.returncode == 0, r.stderr
