@@ -9,6 +9,7 @@ from pathlib import Path
 
 from devin_acp import AcpBridge
 
+from .reviewfix import refresh_hook_artifact
 from .state import State
 from .watcher import Watcher
 
@@ -133,6 +134,7 @@ def main() -> int:
 
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
+    refresh_hook_artifact(repos_root)
     watcher = Watcher(
         org,
         repos_root,

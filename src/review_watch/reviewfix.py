@@ -10,8 +10,10 @@ import logging
 import os
 import sqlite3
 import subprocess
+import sys
+import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -165,6 +167,43 @@ def _default_ref(repo: Path) -> tuple[str, str]:
     return "", ""
 
 
+def _workspace_root(repo: Path) -> Path | None:
+    for parent in (repo, *repo.parents):
+        if (parent / ".workspace.json").exists():
+            return parent
+    return None
+
+
+def refresh_hook_artifact(repo: Path) -> None:
+    ws = _workspace_root(repo)
+    if not ws:
+        return
+    artifact = ws / "scripts" / "githooks" / "pre-push"
+    if not artifact.exists():
+        return
+    builder = Path(__file__).resolve().parents[2] / "scripts" / "build_hook.py"
+    if not builder.exists():
+        return
+    try:
+        r = subprocess.run(
+            [sys.executable, str(builder)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("pre-push artifact rebuild failed: %s", e)
+        return
+    if r.returncode != 0:
+        log.warning("pre-push artifact rebuild failed: %s", r.stderr.strip())
+        return
+    if r.stdout.encode() == artifact.read_bytes():
+        return
+    artifact.write_text(r.stdout)
+    artifact.chmod(artifact.stat().st_mode | 0o111)
+    log.info("rebuilt deployed pre-push artifact at %s", artifact)
+
+
 def inspect_repo(repo: Path) -> GitState:
     repo = repo.resolve()
     git_dir = Path(_out(repo, "rev-parse", "--git-dir"))
@@ -233,9 +272,20 @@ def sync_default(state: GitState) -> GitState:
     return merged
 
 
+def _remote_branch_ref(state: GitState) -> str:
+    for ref in ("@{upstream}", f"refs/remotes/origin/{state.branch}"):
+        if (
+            _git(state.repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False).returncode
+            == 0
+        ):
+            return ref
+    return ""
+
+
 def scan_payload(state: GitState) -> str:
+    scan_base = _remote_branch_ref(state) or state.default_ref
     history = _git(
-        state.repo, "log", "-p", "--cc", "--format=", f"{state.default_ref}..HEAD"
+        state.repo, "log", "-p", "--cc", "--format=", f"{scan_base}..HEAD"
     ).stdout
     working = _git(state.repo, "diff", "HEAD").stdout if state.dirty else ""
     if history and working:
@@ -370,14 +420,19 @@ def _unhide_once(db: Path, session_id: str) -> bool | None:
         return cur.rowcount > 0
 
 
-def _unhide_session(session_id: str | None, db: Path | None = None) -> None:
+def _unhide_session(
+    session_id: str | None,
+    db: Path | None = None,
+    attempts: int = 4,
+    delay: float = 0.5,
+) -> None:
     if not session_id:
         return
     db = db or Path.home() / ".local/share/devin/cli/sessions.db"
     if not db.exists():
         return
     missing = False
-    for attempt in range(4):
+    for attempt in range(attempts):
         try:
             result = _unhide_once(db, session_id)
         except sqlite3.Error as e:
@@ -387,10 +442,15 @@ def _unhide_session(session_id: str | None, db: Path | None = None) -> None:
             if result is not False:
                 return
             missing = True
-        if attempt < 3:
-            time.sleep(0.5)
+        if attempt < attempts - 1:
+            time.sleep(delay)
     if missing:
         log.warning("session %s not found in sessions.db", session_id)
+
+
+def _unhide_background(session_id: str | None) -> None:
+    with suppress(Exception):
+        _unhide_session(session_id, attempts=150, delay=2.0)
 
 
 @dataclass
@@ -460,6 +520,7 @@ def run_gate(
     model: str | None = None,
 ) -> int:
     state = inspect_repo(repo)
+    refresh_hook_artifact(state.repo)
     if state.on_default:
         raise GateError(f"on the default branch {state.branch}; switch to a feature branch")
     if not dry_run:
@@ -510,6 +571,7 @@ def run_gate(
         sid = getattr(bridge, "session_id", None)
         sessions[kind].append(sid)
         _unhide_session(sid)
+        threading.Thread(target=_unhide_background, args=(sid,), daemon=True).start()
         return bridge
 
     try:

@@ -389,6 +389,14 @@ class TestRunGate:
         assert on_disk["review"] == [made[0][1].session_id]
         assert on_disk["fix"] == [made[1][1].session_id]
 
+    def test_stale_hook_artifact_rebuilt(self, repo, tmp_path):
+        (tmp_path / ".workspace.json").write_text("{}")
+        artifact = tmp_path / "scripts" / "githooks" / "pre-push"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("stale artifact\n")
+        assert run_gate(repo, dry_run=True, bridge_factory=fake_factory([], [])) == 0
+        assert artifact.read_text() == HOOK.read_text()
+
     def test_dead_review_bridge_respawns_next_round(self, repo):
         made = []
         replies = [FINDINGS, FIXED, FINDINGS]

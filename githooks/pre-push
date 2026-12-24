@@ -153,7 +153,7 @@ def main() -> int:
         parts = line.split()
         if len(parts) < 4:
             continue
-        local_sha, remote_ref = parts[1], parts[2]
+        local_sha, remote_ref, remote_sha = parts[1], parts[2], parts[3]
         is_branch = remote_ref.startswith("refs/heads/")
         is_tag = remote_ref.startswith("refs/tags/")
         if local_sha == ZERO or not (is_branch or is_tag):
@@ -165,8 +165,9 @@ def main() -> int:
             failures.append((name, "pushed object is not a commit; failing closed"))
             continue
 
+        scan_base = remote_sha if remote_sha != ZERO else base
         scan_out, scan_err = git_checked(
-            "log", "-p", "--cc", "--format=", f"{base}..{commit}"
+            "log", "-p", "--cc", "--format=", f"{scan_base}..{commit}"
         )
         if scan_err:
             failures.append((name, f"scan failed ({scan_err}); failing closed"))
