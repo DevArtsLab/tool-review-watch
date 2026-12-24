@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import subprocess
 from datetime import UTC, datetime
@@ -147,6 +148,7 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> str:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
     except subprocess.TimeoutExpired:
         return ""
@@ -163,7 +165,7 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     """
     if not branch or not merged_head:
         return False
-    if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD"):
+    if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD").strip():
         return False
     tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
     if not tip or tip != merged_head:
@@ -277,6 +279,15 @@ class Watcher:
             merged_at = pr.get("mergedAt") or ""
             if merged_at < since:
                 continue
+            clone = self.repos_root / repo.split("/", 1)[1]
+            if clone.is_dir() and not self.dry_run:
+                try:
+                    if sweep_merged_branch(
+                        clone, pr.get("headRefName") or "", pr.get("headRefOid") or ""
+                    ):
+                        log.info("swept merged branch %s in %s", pr.get("headRefName"), clone)
+                except Exception as e:
+                    log.warning("sweep failed for %s: %s", clone, e)
             key = f"harvest:{repo}#{pr['number']}"
             if self.state.handled(key, pr["number"]):
                 if not blocked:
@@ -327,15 +338,6 @@ class Watcher:
             if not blocked:
                 newest = max(newest, merged_at)
             dispatched += 1
-            clone = self.repos_root / repo.split("/", 1)[1]
-            if clone.is_dir() and not self.dry_run:
-                try:
-                    if sweep_merged_branch(
-                        clone, pr.get("headRefName") or "", pr.get("headRefOid") or ""
-                    ):
-                        log.info("swept merged branch %s in %s", pr.get("headRefName"), clone)
-                except Exception as e:
-                    log.warning("sweep failed for %s: %s", clone, e)
         if not self.dry_run and newest > since:
             self.state.set_harvest_since(newest)
         return dispatched

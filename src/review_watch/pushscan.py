@@ -105,7 +105,10 @@ def _diff_target(line: str) -> str:
     if line.startswith(("diff --cc ", "diff --combined ")):
         return _unquote_path(line.split(" ", 2)[2].strip())
     m = DIFF_GIT_RE.match(line)
-    return _unquote_path(m.group(2)) if m else ""
+    if not m:
+        return ""
+    target = _unquote_path(m.group(2))
+    return target[2:] if target.startswith("b/") else target
 
 
 def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]]]:
@@ -122,8 +125,6 @@ def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]]]:
             if in_file and current and not deleted and not path_recorded:
                 paths.append(current)
             current = _diff_target(line)
-            if current.startswith("b/"):
-                current = current[2:]
             in_file = True
             deleted = False
             path_recorded = False

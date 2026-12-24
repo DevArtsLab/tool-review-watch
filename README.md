@@ -31,7 +31,7 @@ Or run as a launchd agent: add a `launchd/review-watch.plist` template under the
 
 ## Configuration
 
-Settings resolve in order: process environment, repo `.env.local`, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/`), the repos root to the workspace root, and everything else to the defaults below.
+Settings resolve in order: process environment, repo `.env.local`, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/<lab>.json` or `registry/identity/<lab>.json`), the repos root to the workspace root, and everything else to the defaults below.
 
 | Env var                        | Default                | Purpose                                                                                                     |
 | ------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -43,6 +43,7 @@ Settings resolve in order: process environment, repo `.env.local`, then the work
 | `REVIEW_WATCH_TRUSTED_AUTHORS` | `devin-ai-integration` | Comma-separated logins allowed to trigger dispatches, in addition to org members, owners, and collaborators |
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto`                 | Bridge permission answering: `auto` allows, `readonly` rejects                                              |
 | `REVIEW_WATCH_LEGACY_MODE`     | unset                  | Mode to attribute pre-mode dedupe records to; unset keeps them unused                                       |
+| `REVIEW_WATCH_MODEL`           | unset                  | Model passed to each watcher Devin bridge session                                                           |
 
 A repo without a local checkout is cloned into the root automatically
 (disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped
@@ -60,6 +61,9 @@ second session that loads the repo's rules and skills, re-reviews until clean
 uv run review-fix                 # in any feature-branch checkout
 uv run review-fix --dry-run       # inspect without starting sessions
 ```
+
+`--model` selects the model for the review and fix sessions (env:
+`REVIEW_FIX_MODEL`).
 
 The attestation lives in `.git/review-fix/` (never committed), binds the exact
 commit and default-branch commit, and expires the moment either moves.
