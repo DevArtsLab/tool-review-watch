@@ -82,12 +82,13 @@ def _identity_org() -> str:
             org = _manifest_org(d / f"{lab_name}.json")
             if org:
                 return org
-    for d in dirs:
-        candidates = [p for p in d.glob("*.json") if p.name != "identity.schema.json"]
-        if len(candidates) == 1:
-            org = _manifest_org(candidates[0])
-            if org:
-                return org
+    if not lab_name:
+        for d in dirs:
+            candidates = [p for p in d.glob("*.json") if p.name != "identity.schema.json"]
+            if len(candidates) == 1:
+                org = _manifest_org(candidates[0])
+                if org:
+                    return org
     return ""
 
 

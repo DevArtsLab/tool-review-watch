@@ -7,6 +7,7 @@ the fleet pre-push hook verifies; the hook itself never runs agent work.
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import subprocess
 import time
@@ -75,8 +76,29 @@ def _out(repo: Path, *args: str) -> str:
     return _git(repo, *args).stdout.strip()
 
 
+REMOTE_TIMEOUT = 10
+FETCH_TIMEOUT = 60
+
+
+def _remote(
+    repo: Path, *args: str, timeout: float = REMOTE_TIMEOUT
+) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _remote_head(repo: Path) -> str:
-    r = _git(repo, "ls-remote", "--symref", "origin", "HEAD", check=False)
+    r = _remote(repo, "ls-remote", "--symref", "origin", "HEAD")
+    if r is None or r.returncode != 0:
+        return ""
     for line in r.stdout.splitlines():
         parts = line.split()
         if (
@@ -110,7 +132,7 @@ def _remote_default(repo: Path) -> str:
             return cand
     discovered = _remote_head(repo)
     if discovered:
-        _git(repo, "fetch", "origin", discovered, check=False)
+        _remote(repo, "fetch", "origin", discovered, timeout=FETCH_TIMEOUT)
         if (
             _git(
                 repo,
@@ -333,23 +355,19 @@ End your reply with exactly one fenced json block, no text after it:
 
 
 def _unhide_once(db: Path, session_id: str) -> bool | None:
-    try:
-        with closing(sqlite3.connect(db, timeout=2)) as con:
-            columns = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
-            if not {"id", "hidden"} <= columns:
-                log.warning(
-                    "sessions.db sessions schema is unexpected (columns=%s); "
-                    "cannot unhide session %s",
-                    sorted(columns),
-                    session_id,
-                )
-                return None
-            cur = con.execute("UPDATE sessions SET hidden=0 WHERE id=?", (session_id,))
-            con.commit()
-            return cur.rowcount > 0
-    except sqlite3.Error as e:
-        log.warning("could not unhide session %s: %s", session_id, e)
-        return None
+    with closing(sqlite3.connect(db, timeout=2)) as con:
+        columns = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
+        if not {"id", "hidden"} <= columns:
+            log.warning(
+                "sessions.db sessions schema is unexpected (columns=%s); "
+                "cannot unhide session %s",
+                sorted(columns),
+                session_id,
+            )
+            return None
+        cur = con.execute("UPDATE sessions SET hidden=0 WHERE id=?", (session_id,))
+        con.commit()
+        return cur.rowcount > 0
 
 
 def _unhide_session(session_id: str | None, db: Path | None = None) -> None:
@@ -358,12 +376,21 @@ def _unhide_session(session_id: str | None, db: Path | None = None) -> None:
     db = db or Path.home() / ".local/share/devin/cli/sessions.db"
     if not db.exists():
         return
+    missing = False
     for attempt in range(4):
-        if _unhide_once(db, session_id) is not False:
-            return
+        try:
+            result = _unhide_once(db, session_id)
+        except sqlite3.Error as e:
+            missing = False
+            log.warning("could not unhide session %s: %s", session_id, e)
+        else:
+            if result is not False:
+                return
+            missing = True
         if attempt < 3:
             time.sleep(0.5)
-    log.warning("session %s not found in sessions.db", session_id)
+    if missing:
+        log.warning("session %s not found in sessions.db", session_id)
 
 
 @dataclass
@@ -475,7 +502,11 @@ def run_gate(
 
     def _spawn(kind: str, **kw):
         bridge = factory(state.repo, model=model, **kw)
-        bridge.new_session()
+        try:
+            bridge.new_session()
+        except Exception:
+            bridge.close()
+            raise
         sid = getattr(bridge, "session_id", None)
         sessions[kind].append(sid)
         _unhide_session(sid)
