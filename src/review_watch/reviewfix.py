@@ -177,8 +177,12 @@ def _workspace_root(repo: Path) -> Path | None:
 def _checkout_is_released(root: Path) -> bool:
     head = _git(root, "rev-parse", "HEAD", check=False).stdout.strip()
     released = _git(
-        root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}", check=False
+        root, "rev-parse", "--verify", "@{upstream}^{commit}", check=False
     ).stdout.strip()
+    if not released:
+        released = _git(
+            root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}", check=False
+        ).stdout.strip()
     if not head or not released or head != released:
         return False
     dirty = _git(
@@ -266,7 +270,7 @@ def inspect_repo(repo: Path) -> GitState:
 
 def sync_default(state: GitState) -> GitState:
     if not state.default_ref.startswith("refs/heads/"):
-        _git(state.repo, "fetch", "origin", state.default)
+        _remote(state.repo, "fetch", "origin", state.default, timeout=FETCH_TIMEOUT)
     state = inspect_repo(state.repo)
     if state.behind == 0:
         state.synced = True
@@ -455,6 +459,7 @@ def _unhide_session(
 ) -> None:
     if not session_id:
         return
+    # sessions.db is a private CLI format; the update is best-effort and schema-drift tolerant
     db = db or Path.home() / ".local/share/devin/cli/sessions.db"
     if not db.exists():
         return
