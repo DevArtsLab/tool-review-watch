@@ -98,7 +98,13 @@ def _remote_default(repo: Path) -> str:
     candidates.extend(c for c in DEFAULT_BRANCHES if c not in candidates)
     for cand in candidates:
         if (
-            _git(repo, "rev-parse", "--verify", f"origin/{cand}^{{commit}}", check=False).returncode
+            _git(
+                repo,
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{cand}^{{commit}}",
+                check=False,
+            ).returncode
             == 0
         ):
             return cand
@@ -107,7 +113,11 @@ def _remote_default(repo: Path) -> str:
         _git(repo, "fetch", "origin", discovered, check=False)
         if (
             _git(
-                repo, "rev-parse", "--verify", f"origin/{discovered}^{{commit}}", check=False
+                repo,
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{discovered}^{{commit}}",
+                check=False,
             ).returncode
             == 0
         ):
@@ -126,7 +136,7 @@ def _local_default(repo: Path) -> str:
 def _default_ref(repo: Path) -> tuple[str, str]:
     default = _remote_default(repo)
     if default:
-        return default, f"origin/{default}"
+        return default, f"refs/remotes/origin/{default}"
     default = _local_default(repo)
     if default:
         return default, f"refs/heads/{default}"
@@ -368,6 +378,7 @@ class Attestation:
     timestamp: str
     run_dir: str
     sessions: dict
+    base_ref: str = ""
 
     def to_json(self) -> str:
         return json.dumps(self.__dict__, indent=2) + "\n"
@@ -546,6 +557,7 @@ def run_gate(
         timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         run_dir=str(run_dir),
         sessions=sessions,
+        base_ref=state.default_ref,
     )
     path = write_attestation(state.git_dir, att)
     if valid_for_push:

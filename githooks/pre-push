@@ -32,7 +32,19 @@ def git_checked(*args: str) -> tuple[str, str]:
 
 
 def remote_head(remote: str) -> str:
-    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run(
+            ["git", "ls-remote", "--symref", remote, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
+    out = r.stdout.strip() if r.returncode == 0 else ""
+    for line in out.splitlines():
         parts = line.split()
         if (
             len(parts) == 3
@@ -51,10 +63,12 @@ def remote_default(remote: str) -> str:
         candidates.append(head[len(remote) + 1:])
     candidates.extend(cand for cand in DEFAULTS if cand not in candidates)
     for cand in candidates:
-        if git("rev-parse", "--verify", f"{remote}/{cand}^{{commit}}"):
+        if git("rev-parse", "--verify", f"refs/remotes/{remote}/{cand}^{{commit}}"):
             return cand
     discovered = remote_head(remote)
-    if discovered and git("rev-parse", "--verify", f"{remote}/{discovered}^{{commit}}"):
+    if discovered and git(
+        "rev-parse", "--verify", f"refs/remotes/{remote}/{discovered}^{{commit}}"
+    ):
         return discovered
     return ""
 
@@ -116,7 +130,7 @@ def main() -> int:
 
     remote = sys.argv[1] if len(sys.argv) > 1 else "origin"
     default = remote_default(remote)
-    default_ref = f"{remote}/{default}" if default else ""
+    default_ref = f"refs/remotes/{remote}/{default}" if default else ""
     if not default:
         default = local_default()
         if default:
@@ -194,8 +208,12 @@ def main() -> int:
             is_tag and is_ancestor(commit, str(att.get("head") or "")) is True
         ):
             failures.append((name, "commits changed since the review; rerun review-fix"))
-        elif att.get("base") != base:
-            failures.append((name, f"{default_ref} moved since the review; rerun review-fix"))
+        else:
+            att_base_ref = str(att.get("base_ref") or default_ref)
+            if att.get("base") != git("rev-parse", f"{att_base_ref}^{{commit}}"):
+                failures.append(
+                    (name, f"{att_base_ref} moved since the review; rerun review-fix")
+                )
 
     if failures:
         for branch, reason in failures:
