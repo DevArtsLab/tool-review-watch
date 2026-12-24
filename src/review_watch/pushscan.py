@@ -111,9 +111,12 @@ def _diff_target(line: str) -> str:
     return target[2:] if target.startswith("b/") else target
 
 
-def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]]]:
+def _parse_diff(
+    diff_text: str,
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
     paths: list[str] = []
     additions: list[tuple[str, str]] = []
+    renames: list[tuple[str, str]] = []
     current = ""
     in_file = False
     deleted = False
@@ -138,8 +141,8 @@ def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]]]:
             continue
         if line.startswith(("rename from ", "copy from ")):
             source = _unquote_path(line.split(" ", 2)[2].strip())
-            if source and source not in paths:
-                paths.append(source)
+            if source:
+                renames.append((source, current))
             continue
         if not hunk_started and line.startswith("+++ "):
             target = _unquote_path(line[4:].strip())
@@ -163,7 +166,7 @@ def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]]]:
                 additions.append((current, line[hunk_prefix_width:]))
     if in_file and current and not deleted and not path_recorded:
         paths.append(current)
-    return paths, additions
+    return paths, additions, renames
 
 
 def added_lines(diff_text: str) -> list[tuple[str, str]]:
@@ -222,13 +225,26 @@ def scan_diff(diff_text: str, config: dict | None = None) -> list[Finding]:
 
     findings: list[Finding] = []
 
-    for path in diff_file_paths(diff_text):
+    paths, additions, renames = _parse_diff(diff_text)
+
+    for path in paths:
         if forbidden_filename(path):
             findings.append(
                 Finding("forbidden-file", "blocker", path, "file type must not be committed")
             )
 
-    for path, text in added_lines(diff_text):
+    for source, target in renames:
+        if forbidden_filename(source):
+            findings.append(
+                Finding(
+                    "forbidden-file",
+                    "warning",
+                    target or source,
+                    f"renamed from forbidden file {source}; content not in diff",
+                )
+            )
+
+    for path, text in additions:
         for rx in SECRET_RES:
             m = rx.search(text)
             if m:

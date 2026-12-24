@@ -213,6 +213,32 @@ class TestDiffParser:
         findings = scan_diff(diff)
         assert any(f.kind == "forbidden-file" and f.file == "config/.env" for f in findings)
 
+    def test_rename_to_forbidden_name_blocked(self):
+        diff = (
+            "diff --git a/ok.txt b/config/.env\n"
+            "similarity index 100%\n"
+            "rename from ok.txt\n"
+            "rename to config/.env\n"
+        )
+        findings = scan_diff(diff)
+        assert any(
+            f.kind == "forbidden-file" and f.severity == "blocker" for f in findings
+        )
+
+    def test_rename_away_from_forbidden_name_warns(self):
+        diff = (
+            "diff --git a/config/.env b/config/ok.txt\n"
+            "similarity index 100%\n"
+            "rename from config/.env\n"
+            "rename to config/ok.txt\n"
+        )
+        findings = scan_diff(diff)
+        blockers, warnings = summarize(findings)
+        assert not blockers
+        assert any(
+            f.kind == "forbidden-file" and f.file == "config/ok.txt" for f in warnings
+        )
+
 
 class TestHelpers:
     def test_added_lines_skips_headers(self):

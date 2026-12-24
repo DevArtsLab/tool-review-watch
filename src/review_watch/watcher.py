@@ -174,12 +174,7 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     if not tip or tip != merged_head:
         return False
     _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
-    r = subprocess.run(
-        ["git", "-C", str(cwd), "branch", "-D", branch],
-        capture_output=True,
-        text=True,
-    )
-    return r.returncode == 0
+    return bool(_git(cwd, "branch", "-D", branch))
 
 
 class Watcher:

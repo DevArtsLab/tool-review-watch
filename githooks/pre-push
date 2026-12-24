@@ -56,7 +56,8 @@ def remote_head(remote: str) -> str:
     return ""
 
 
-def remote_default(remote: str) -> str:
+def remote_default(remote: str) -> tuple[str, str]:
+    """Resolve the local default ref name for `remote` plus the remote's HEAD."""
     candidates = []
     head = git("symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
     if head.startswith(f"{remote}/"):
@@ -64,13 +65,13 @@ def remote_default(remote: str) -> str:
     candidates.extend(cand for cand in DEFAULTS if cand not in candidates)
     for cand in candidates:
         if git("rev-parse", "--verify", f"refs/remotes/{remote}/{cand}^{{commit}}"):
-            return cand
+            return cand, cand
     discovered = remote_head(remote)
     if discovered and git(
         "rev-parse", "--verify", f"refs/remotes/{remote}/{discovered}^{{commit}}"
     ):
-        return discovered
-    return ""
+        return discovered, discovered
+    return "", discovered
 
 
 def local_default() -> str:
@@ -137,14 +138,13 @@ def main() -> int:
         git_path = Path.cwd() / git_path
 
     remote = sys.argv[1] if len(sys.argv) > 1 else "origin"
-    default = remote_default(remote)
+    default, discovered = remote_default(remote)
     default_ref = f"refs/remotes/{remote}/{default}" if default else ""
     if not default:
         default = local_default()
         if default:
             default_ref = f"refs/heads/{default}"
     if not default:
-        discovered = remote_head(remote)
         if discovered:
             hint = (
                 f"remote default is {discovered}; "
