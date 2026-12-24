@@ -135,6 +135,7 @@ def main() -> int:
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
     refresh_hook_artifact(repos_root)
+    model = os.getenv("REVIEW_WATCH_MODEL")
     watcher = Watcher(
         org,
         repos_root,
@@ -145,6 +146,7 @@ def main() -> int:
         permission_mode,
         lessons_repo,
         harvest,
+        model=model,
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s

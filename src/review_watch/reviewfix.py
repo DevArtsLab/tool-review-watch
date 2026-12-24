@@ -425,6 +425,7 @@ def _unhide_session(
     db: Path | None = None,
     attempts: int = 4,
     delay: float = 0.5,
+    warn_missing: bool = True,
 ) -> None:
     if not session_id:
         return
@@ -444,7 +445,7 @@ def _unhide_session(
             missing = True
         if attempt < attempts - 1:
             time.sleep(delay)
-    if missing:
+    if missing and warn_missing:
         log.warning("session %s not found in sessions.db", session_id)
 
 
@@ -570,7 +571,7 @@ def run_gate(
             raise
         sid = getattr(bridge, "session_id", None)
         sessions[kind].append(sid)
-        _unhide_session(sid)
+        _unhide_session(sid, warn_missing=False)
         threading.Thread(target=_unhide_background, args=(sid,), daemon=True).start()
         return bridge
 

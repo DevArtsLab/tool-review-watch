@@ -32,7 +32,9 @@ _SECRET_RE = re.compile(
 
 def _child_env() -> dict:
     keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
-    return {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+    env = {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+    env["DEVIN_ACP_BRIDGE"] = "1"
+    return env
 
 
 def _devin_bin() -> str:

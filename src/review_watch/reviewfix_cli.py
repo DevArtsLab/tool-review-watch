@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -24,8 +25,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="inspect and report only")
     parser.add_argument(
         "--model",
-        default=None,
-        help="model for review and fix sessions (default: devin acp enterprise default)",
+        default=os.getenv("REVIEW_FIX_MODEL"),
+        help="model for review and fix sessions (env: REVIEW_FIX_MODEL)",
     )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()

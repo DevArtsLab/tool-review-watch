@@ -288,7 +288,7 @@ class TestRunGate:
     @pytest.fixture(autouse=True)
     def _no_unhide(self, monkeypatch):
         monkeypatch.setattr(
-            "review_watch.reviewfix._unhide_session", lambda session_id: None
+            "review_watch.reviewfix._unhide_session", lambda *a, **k: None
         )
 
     def test_empty_diff_exits_early(self, repo):
@@ -410,6 +410,14 @@ class TestRunGate:
         on_disk = json.loads((runs[0] / "sessions.json").read_text())
         assert on_disk["review"] == [made[0][1].session_id, made[2][1].session_id]
         assert on_disk["fix"] == [made[1][1].session_id]
+
+    def test_scan_payload_excludes_pushed_commits(self, repo):
+        mac_path = "/" + "Users" + "/somebody/x"
+        commit(repo, "leak.txt", "see " + mac_path + "\n", "old leak")
+        git(repo, "push", "origin", "feat/work")
+        commit(repo, "ok.txt", "fine\n", "ok")
+        rc = run_gate(repo, bridge_factory=fake_factory([CLEAN], []))
+        assert rc == 0
 
 
 def run_hook(repo: Path, stdin_text: str):

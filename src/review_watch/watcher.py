@@ -152,6 +152,7 @@ class Watcher:
         permission_mode: str = "auto",
         lessons_repo: str = "agent-skills",
         harvest: bool = True,
+        model: str | None = None,
     ):
         self.org = org
         self.repos_root = repos_root
@@ -162,6 +163,7 @@ class Watcher:
         self.permission_mode = permission_mode
         self.lessons_repo = lessons_repo
         self.harvest = harvest
+        self.model = model
         self._bridges: dict[str, AcpBridge] = {}
 
     def _bridge(self, cwd: Path) -> AcpBridge:
@@ -169,7 +171,7 @@ class Watcher:
         bridge = self._bridges.get(key)
         if bridge and bridge.alive:
             return bridge
-        bridge = AcpBridge(key, permission_mode=self.permission_mode)
+        bridge = AcpBridge(key, permission_mode=self.permission_mode, model=self.model)
         cached = self.state.session_id(key)
         try:
             if cached:
