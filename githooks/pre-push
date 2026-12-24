@@ -3,10 +3,12 @@
 
 Template for scripts/build_hook.py, which embeds pushscan at the marker and emits
 the self-contained artifact deployed to the lab shared hooks directory.
-Bypass for emergencies: git push --no-verify.
 """
 
+from __future__ import annotations
+
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -24,10 +26,79 @@ def git(*args: str) -> str:
 
 def git_checked(*args: str) -> tuple[str, str]:
     r = subprocess.run(["git", *args], capture_output=True, text=True)
-    return (r.stdout if r.returncode == 0 else "", r.stderr.strip() if r.returncode else "")
+    if r.returncode:
+        return "", r.stderr.strip() or f"git exited {r.returncode}"
+    return r.stdout, ""
+
+
+def remote_default(remote: str) -> str:
+    candidates = []
+    head = git("symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
+    if head.startswith(f"{remote}/"):
+        candidates.append(head[len(remote) + 1:])
+    candidates.extend(cand for cand in DEFAULTS if cand not in candidates)
+    prefix = f"{remote}/"
+    tracked = [
+        ref[len(prefix):]
+        for ref in git("for-each-ref", "--format=%(refname:short)", f"refs/remotes/{remote}").splitlines()
+        if ref.startswith(prefix) and ref != f"{remote}/HEAD"
+    ]
+    if len(tracked) == 1 and tracked[0] not in candidates:
+        candidates.append(tracked[0])
+    for cand in candidates:
+        if git("rev-parse", "--verify", f"{remote}/{cand}^{{commit}}"):
+            return cand
+    return ""
+
+
+def local_default() -> str:
+    for cand in DEFAULTS:
+        if git("rev-parse", "--verify", f"refs/heads/{cand}^{{commit}}"):
+            return cand
+    return ""
+
+
+def is_ancestor(ancestor: str, descendant: str) -> bool | None:
+    r = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode == 0:
+        return True
+    if r.returncode == 1:
+        return False
+    return None
+
+
+def chain_repo_hook(push_input: str) -> int:
+    common_dir = git("rev-parse", "--git-common-dir")
+    if not common_dir:
+        return 0
+    common_path = Path(common_dir)
+    if not common_path.is_absolute():
+        common_path = Path.cwd() / common_path
+    repo_hook = common_path / "hooks" / "pre-push"
+    if not repo_hook.is_file() or not os.access(repo_hook, os.X_OK):
+        return 0
+    try:
+        if repo_hook.samefile(Path(sys.argv[0])):
+            return 0
+    except OSError:
+        pass
+    try:
+        r = subprocess.run([str(repo_hook), *sys.argv[1:]], input=push_input, text=True)
+    except OSError as e:
+        print(
+            f"review gate: chained repo hook failed ({e}); failing closed",
+            file=sys.stderr,
+        )
+        return 1
+    return r.returncode
 
 
 def main() -> int:
+    push_input = sys.stdin.read()
     git_dir = git("rev-parse", "--git-dir")
     if not git_dir:
         return 0
@@ -35,28 +106,48 @@ def main() -> int:
     if not git_path.is_absolute():
         git_path = Path.cwd() / git_path
 
-    default = ""
-    for cand in DEFAULTS:
-        if git("rev-parse", "--verify", f"origin/{cand}"):
-            default = cand
-            break
+    remote = sys.argv[1] if len(sys.argv) > 1 else "origin"
+    default = remote_default(remote)
+    default_ref = f"{remote}/{default}" if default else ""
     if not default:
-        return 0
-    base = git("rev-parse", f"origin/{default}")
+        default = local_default()
+        if default:
+            default_ref = f"refs/heads/{default}"
+    if not default:
+        print(
+            f"review gate: no local or remote default branch found for push remote {remote}; "
+            f"run 'git remote set-head {remote} --auto' or fetch a main/master branch, then retry; "
+            "failing closed",
+            file=sys.stderr,
+        )
+        return 1
+    base = git("rev-parse", f"{default_ref}^{{commit}}")
+    if not base:
+        print(f"review gate: cannot resolve {default_ref}; failing closed", file=sys.stderr)
+        return 1
 
     failures = []
-    for line in sys.stdin:
+    for line in push_input.splitlines():
         parts = line.split()
         if len(parts) < 4:
             continue
         local_sha, remote_ref = parts[1], parts[2]
-        if local_sha == ZERO or not remote_ref.startswith("refs/heads/"):
+        is_branch = remote_ref.startswith("refs/heads/")
+        is_tag = remote_ref.startswith("refs/tags/")
+        if local_sha == ZERO or not (is_branch or is_tag):
             continue
-        branch = remote_ref[len("refs/heads/"):]
+        prefix = "refs/heads/" if is_branch else "refs/tags/"
+        name = remote_ref[len(prefix):]
+        commit = git("rev-parse", "--verify", f"{local_sha}^{{commit}}")
+        if not commit:
+            failures.append((name, "pushed object is not a commit; failing closed"))
+            continue
 
-        scan_out, scan_err = git_checked("log", "-p", "--format=", f"origin/{default}..{local_sha}")
+        scan_out, scan_err = git_checked(
+            "log", "-p", "--cc", "--format=", f"{base}..{commit}"
+        )
         if scan_err:
-            failures.append((branch, f"scan failed ({scan_err}); failing closed"))
+            failures.append((name, f"scan failed ({scan_err}); failing closed"))
             continue
         scan = scan_diff(scan_out, load_scan_config(Path.cwd()))
         scan_blockers, scan_warnings = summarize(scan)
@@ -65,33 +156,43 @@ def main() -> int:
         if scan_blockers:
             for f in scan_blockers:
                 print(f"scan: {f.line()}", file=sys.stderr)
-            failures.append((branch, f"content scan found {len(scan_blockers)} blocker(s)"))
+            failures.append((name, f"content scan found {len(scan_blockers)} blocker(s)"))
             continue
-        if branch == default:
+        if is_branch and name == default:
+            continue
+        merged = is_ancestor(commit, base)
+        if merged is None:
+            failures.append(
+                (name, f"cannot compare {remote_ref} with {default_ref}; failing closed")
+            )
+            continue
+        if merged:
             continue
 
         att_path = git_path / "review-fix" / "attestation.json"
         att = None
         try:
-            att = json.loads(att_path.read_text())
+            raw = json.loads(att_path.read_text())
+            if isinstance(raw, dict):
+                att = raw
         except (OSError, json.JSONDecodeError):
             pass
 
         if not att:
-            failures.append((branch, "no review-fix attestation; run review-fix first"))
+            failures.append((name, "no review-fix attestation; run review-fix first"))
         elif att.get("verdict") != "clean" or not att.get("valid_for_push"):
-            failures.append((branch, "last review-fix run did not finish clean"))
-        elif att.get("head") != local_sha:
-            failures.append((branch, "commits changed since the review; rerun review-fix"))
-        elif base and att.get("base") != base:
-            failures.append((branch, f"origin/{default} moved since the review; rerun review-fix"))
+            failures.append((name, "last review-fix run did not finish clean"))
+        elif att.get("head") != commit:
+            failures.append((name, "commits changed since the review; rerun review-fix"))
+        elif att.get("base") != base:
+            failures.append((name, f"{default_ref} moved since the review; rerun review-fix"))
 
-    if not failures:
-        return 0
-    for branch, reason in failures:
-        print(f"review gate: {branch}: {reason}", file=sys.stderr)
-    print("review gate: push blocked; use --no-verify only for emergencies", file=sys.stderr)
-    return 1
+    if failures:
+        for branch, reason in failures:
+            print(f"review gate: {branch}: {reason}", file=sys.stderr)
+        print("review gate: push blocked; run review-fix first", file=sys.stderr)
+        return 1
+    return chain_repo_hook(push_input)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -98,6 +99,7 @@ class FakeBridge:
         self.replies = replies
         self.kwargs = None
         self.session_started = False
+        self.session_id = f"fake-{id(self):x}"
 
     def new_session(self):
         self.session_started = True
@@ -169,6 +171,7 @@ class TestAttestation:
             valid_for_push=True,
             timestamp="t",
             run_dir="r",
+            sessions={},
         )
 
     def test_roundtrip(self, tmp_path):
@@ -275,6 +278,12 @@ class TestGitState:
 
 
 class TestRunGate:
+    @pytest.fixture(autouse=True)
+    def _no_unhide(self, monkeypatch):
+        monkeypatch.setattr(
+            "review_watch.reviewfix._unhide_session", lambda session_id: None
+        )
+
     def test_empty_diff_exits_early(self, repo):
         git(repo, "checkout", "main")
         git(repo, "checkout", "-b", "feat/empty")
@@ -342,6 +351,38 @@ class TestRunGate:
         with pytest.raises(GateError, match="default branch"):
             run_gate(repo)
 
+    def test_sessions_json_emitted(self, repo):
+        made = []
+        rc = run_gate(repo, bridge_factory=fake_factory([CLEAN], made))
+        assert rc == 0
+        att = read_attestation(inspect_repo(repo).git_dir)
+        on_disk = json.loads((Path(att["run_dir"]) / "sessions.json").read_text())
+        assert on_disk == {"review": [made[0][1].session_id], "fix": []}
+        assert att["sessions"] == on_disk
+
+    def test_sessions_recorded_across_rounds(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, CLEAN]
+        rc = run_gate(repo, bridge_factory=fake_factory(replies, made))
+        assert rc == 0
+        att = read_attestation(inspect_repo(repo).git_dir)
+        assert att["sessions"] == {
+            "review": [made[0][1].session_id, made[2][1].session_id],
+            "fix": [made[1][1].session_id],
+        }
+
+    def test_sessions_json_written_when_not_clean(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS]
+        rc = run_gate(repo, max_rounds=3, bridge_factory=fake_factory(replies, made))
+        assert rc == 1
+        runs = list((inspect_repo(repo).git_dir / "review-fix" / "runs").iterdir())
+        assert len(runs) == 1
+        on_disk = json.loads((runs[0] / "sessions.json").read_text())
+        review_sids = [made[0][1].session_id, made[2][1].session_id, made[4][1].session_id]
+        assert on_disk["review"] == review_sids
+        assert on_disk["fix"] == [made[1][1].session_id, made[3][1].session_id]
+
 
 def run_hook(repo: Path, stdin_text: str):
     return subprocess.run(
@@ -351,6 +392,47 @@ def run_hook(repo: Path, stdin_text: str):
         text=True,
         cwd=repo,
     )
+
+
+def arm_at(repo: Path, head: str, base: str) -> None:
+    git_dir = Path(git(repo, "rev-parse", "--git-dir"))
+    if not git_dir.is_absolute():
+        git_dir = repo / git_dir
+    write_attestation(
+        git_dir,
+        Attestation(
+            head=head,
+            base=base,
+            diff_sha256="d",
+            verdict="clean",
+            rounds=1,
+            synced=True,
+            valid_for_push=True,
+            timestamp="t",
+            run_dir="r",
+            sessions={},
+        ),
+    )
+
+
+@pytest.fixture
+def init_fetch_repo(tmp_path: Path) -> Path:
+    """git init + remote add + fetch: no refs/remotes/origin/HEAD, default is 'trunk'."""
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "trunk", str(bare))
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    configure(seed)
+    commit(seed, "base.txt", "base\n", "base")
+    git(seed, "push", "origin", "trunk")
+    r = tmp_path / "repo"
+    git(tmp_path, "init", "-b", "trunk", str(r))
+    configure(r)
+    git(r, "remote", "add", "origin", str(bare))
+    git(r, "fetch", "origin")
+    git(r, "checkout", "-b", "feat/work", "origin/trunk")
+    commit(r, "feat.txt", "feature\n", "feat")
+    return r
 
 
 class TestPrePushHook:
@@ -372,6 +454,7 @@ class TestPrePushHook:
                 valid_for_push=True,
                 timestamp="t",
                 run_dir="r",
+                sessions={},
             ),
         )
 
@@ -419,6 +502,69 @@ class TestPrePushHook:
     def test_skips_deletion(self, repo):
         r = run_hook(repo, f"refs/heads/feat/work {'0' * 40} refs/heads/feat/work abc\n")
         assert r.returncode == 0, r.stderr
+
+    def test_tag_of_merged_commit_skips_gate(self, repo):
+        sha = git(repo, "rev-parse", "main")
+        r = run_hook(repo, f"refs/tags/v1 {sha} refs/tags/v1 {'0' * 40}\n")
+        assert r.returncode == 0, r.stderr
+
+    def test_tag_of_unmerged_commit_needs_attestation(self, repo):
+        sha = git(repo, "rev-parse", "feat/work")
+        r = run_hook(repo, f"refs/tags/v1 {sha} refs/tags/v1 {'0' * 40}\n")
+        assert r.returncode == 1
+        assert "attestation" in r.stderr
+
+    def test_tag_of_unmerged_commit_allowed_when_armed(self, repo):
+        sha = git(repo, "rev-parse", "feat/work")
+        arm_at(repo, sha, git(repo, "rev-parse", "origin/main"))
+        r = run_hook(repo, f"refs/tags/v1 {sha} refs/tags/v1 {'0' * 40}\n")
+        assert r.returncode == 0, r.stderr
+
+    def test_remote_head_missing_uses_single_tracked_branch(self, init_fetch_repo):
+        repo = init_fetch_repo
+        sha = git(repo, "rev-parse", "feat/work")
+        base = git(repo, "rev-parse", "origin/trunk")
+        arm_at(repo, sha, base)
+        r = run_hook(
+            repo, f"refs/heads/feat/work {sha} refs/heads/feat/work {'0' * 40}\n"
+        )
+        assert r.returncode == 0, r.stderr
+
+    def test_local_default_fallback(self, repo):
+        git(repo, "update-ref", "-d", "refs/remotes/origin/HEAD")
+        git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+        sha = git(repo, "rev-parse", "feat/work")
+        arm_at(repo, sha, git(repo, "rev-parse", "refs/heads/main"))
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 0, r.stderr
+
+    def test_no_default_branch_reports_remediation(self, repo):
+        git(repo, "update-ref", "-d", "refs/remotes/origin/HEAD")
+        git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+        git(repo, "branch", "-D", "main")
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "git remote set-head" in r.stderr
+
+    def test_chains_repo_hook(self, repo, tmp_path):
+        marker = tmp_path / "chained-ran"
+        hook = repo / ".git" / "hooks" / "pre-push"
+        hook.write_text(
+            "#!/bin/sh\ncat >/dev/null\ntouch " + str(marker) + "\nexit 0\n"
+        )
+        hook.chmod(0o755)
+        self_arm(repo)
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 0, r.stderr
+        assert marker.exists()
+
+    def test_chained_hook_failure_propagates(self, repo):
+        hook = repo / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\ncat >/dev/null\nexit 7\n")
+        hook.chmod(0o755)
+        self_arm(repo)
+        r = run_hook(repo, self.push_line(repo))
+        assert r.returncode == 7
 
 
 class TestVerdictValidation:
@@ -494,7 +640,7 @@ class TestHistoryScan:
         dead = "f" * 40
         r = run_hook(repo, f"refs/heads/feat/work {dead} refs/heads/feat/work {'0' * 40}\n")
         assert r.returncode == 1
-        assert "scan failed" in r.stderr
+        assert "not a commit" in r.stderr
 
 
 def self_arm(repo: Path):
@@ -511,5 +657,6 @@ def self_arm(repo: Path):
             valid_for_push=True,
             timestamp="t",
             run_dir="r",
+            sessions={},
         ),
     )

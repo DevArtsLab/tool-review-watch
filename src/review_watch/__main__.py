@@ -1,3 +1,6 @@
+"""CLI execution entrypoint."""
+
+import json
 import logging
 import os
 import sys
@@ -14,6 +17,13 @@ DATA_DIR = REPO_ROOT / "data"
 SLUG = "tool-review-watch"
 
 
+def _workspace_root() -> Path | None:
+    for parent in [REPO_ROOT, *REPO_ROOT.parents]:
+        if (parent / ".workspace.json").exists():
+            return parent
+    return None
+
+
 def _config_paths() -> list[Path]:
     if p := os.getenv("REVIEW_WATCH_CONFIG"):
         return [Path(os.path.expanduser(p))]
@@ -21,11 +31,9 @@ def _config_paths() -> list[Path]:
     local = REPO_ROOT / ".env.local"
     if local.exists():
         paths.append(local)
-    for parent in [REPO_ROOT, *REPO_ROOT.parents]:
-        if (parent / ".workspace.json").exists():
-            store = parent / "config" / "projects" / SLUG / "config"
-            paths.append(store / "review-watch.env")
-            break
+    if ws := _workspace_root():
+        store = ws / "config" / "projects" / SLUG / "config"
+        paths.append(store / "review-watch.env")
     return paths
 
 
@@ -41,17 +49,61 @@ def _load_config() -> None:
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
+def _manifest_org(path: Path) -> str:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    github = data.get("github")
+    if not isinstance(github, dict):
+        return ""
+    org = github.get("org", "")
+    return org if isinstance(org, str) else ""
+
+
+def _identity_org() -> str:
+    ws = _workspace_root()
+    if ws is None:
+        return ""
+    lab_name = ""
+    try:
+        lines = (ws / "scripts" / "lab.conf").read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, val = line.partition("=")
+        if key.strip() == "LAB_NAME":
+            lab_name = val.strip().strip("\"'")
+    dirs = [ws / "config" / "identity", ws / "registry" / "identity"]
+    for d in dirs:
+        if lab_name and (d / f"{lab_name}.json").is_file():
+            org = _manifest_org(d / f"{lab_name}.json")
+            if org:
+                return org
+    for d in dirs:
+        candidates = [p for p in d.glob("*.json") if p.name != "identity.schema.json"]
+        if len(candidates) == 1:
+            org = _manifest_org(candidates[0])
+            if org:
+                return org
+    return ""
+
+
 def main() -> int:
     _load_config()
     logging.basicConfig(
         level=os.getenv("REVIEW_WATCH_LOG", "INFO"),
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    org = os.getenv("REVIEW_WATCH_ORG")
+    org = os.getenv("REVIEW_WATCH_ORG") or _identity_org()
     if not org:
-        logging.getLogger("review-watch").error("REVIEW_WATCH_ORG not set")
+        logging.getLogger("review-watch").error(
+            "REVIEW_WATCH_ORG not set and no identity manifest github.org found"
+        )
         return 1
-    default_root = Path(__file__).resolve().parents[3]
+    default_root = _workspace_root() or Path(__file__).resolve().parents[3]
     repos_root = Path(os.getenv("REVIEW_WATCH_REPOS_ROOT", str(default_root)))
     poll_s = float(os.getenv("REVIEW_WATCH_POLL_SECONDS", "30"))
     auto_clone = os.getenv("REVIEW_WATCH_AUTO_CLONE", "1") != "0"
