@@ -156,6 +156,19 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> str:
     return r.stdout if r.returncode == 0 else ""
 
 
+def _git_ok(repo: Path, *args: str, timeout: int = 30) -> bool:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
+
+
 def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     """Delete one local branch whose tip matches its merged PR head.
 
@@ -177,6 +190,90 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     return bool(_git(cwd, "branch", "-D", branch))
 
 
+def _worktree_branches(cwd: Path) -> set[str]:
+    out = _git(cwd, "worktree", "list", "--porcelain")
+    branches = set()
+    for line in out.splitlines():
+        if line.startswith("branch refs/heads/"):
+            branches.add(line.split("refs/heads/", 1)[1])
+    return branches
+
+
+def sync_clone(cwd: Path) -> dict:
+    """Fast-forward the local default branch and merge it into idle feature branches.
+
+    Worktree-safe: never checks anything out. The default ref advances only on a
+    verified fast-forward; a checked-out default is pulled only when the tree is
+    clean. Feature branches receive an in-memory merge via merge-tree and
+    commit-tree plumbing; conflicted or checked-out branches are left untouched.
+    """
+    stats = {"ff": False, "merged": [], "conflict": [], "skipped": []}
+    if not (cwd / ".git").exists():
+        return stats
+    _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
+    head = _git(cwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").strip()
+    default = head.split("/", 1)[1] if head.startswith("origin/") else ""
+    if not default:
+        for cand in _DEFAULT_BRANCHES:
+            if _git(cwd, "rev-parse", "--verify", f"refs/remotes/origin/{cand}"):
+                default = cand
+                break
+    if not default:
+        return stats
+    remote = f"origin/{default}"
+    remote_tip = _git(cwd, "rev-parse", "--verify", remote).strip()
+    if not remote_tip:
+        return stats
+    checked_out = _worktree_branches(cwd)
+
+    local_tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{default}").strip()
+    ffable = _git_ok(cwd, "merge-base", "--is-ancestor", local_tip, remote_tip)
+    if local_tip and local_tip != remote_tip and ffable:
+        if default in checked_out:
+            clean = not _git(cwd, "status", "--porcelain")
+            if clean and _git_ok(cwd, "merge", "--ff-only", remote, timeout=60):
+                stats["ff"] = True
+        elif _git_ok(cwd, "update-ref", f"refs/heads/{default}", remote_tip):
+            stats["ff"] = True
+
+    for ref in _git(cwd, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines():
+        branch = ref.strip()
+        if not branch or branch == default or branch in checked_out:
+            continue
+        tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+        if not tip or tip == remote_tip:
+            continue
+        if _git_ok(cwd, "merge-base", "--is-ancestor", remote_tip, tip):
+            continue
+        mt = subprocess.run(
+            ["git", "-C", str(cwd), "merge-tree", "--write-tree", tip, remote_tip],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        if mt.returncode != 0 or not mt.stdout.strip():
+            stats["conflict"].append(branch)
+            continue
+        tree = mt.stdout.splitlines()[0].strip()
+        commit = _git(
+            cwd,
+            "commit-tree",
+            tree,
+            "-p",
+            tip,
+            "-p",
+            remote_tip,
+            "-m",
+            f"merge {remote} into {branch} (review-watch auto-sync)",
+        ).strip()
+        if commit and _git_ok(cwd, "update-ref", f"refs/heads/{branch}", commit):
+            stats["merged"].append(branch)
+        else:
+            stats["skipped"].append(branch)
+    return stats
+
+
 class Watcher:
     def __init__(
         self,
@@ -190,6 +287,8 @@ class Watcher:
         lessons_repo: str = "agent-skills",
         harvest: bool = True,
         model: str | None = None,
+        sync_local: bool = True,
+        sync_every: int = 12,
     ):
         self.org = org
         self.repos_root = repos_root
@@ -201,6 +300,9 @@ class Watcher:
         self.lessons_repo = lessons_repo
         self.harvest = harvest
         self.model = model
+        self.sync_local = sync_local
+        self.sync_every = sync_every
+        self._sync_tick = 0
         self._bridges: dict[str, AcpBridge] = {}
 
     def _bridge(self, cwd: Path) -> AcpBridge:
@@ -258,8 +360,33 @@ class Watcher:
             dispatched += 1
         if self.harvest:
             dispatched += self._harvest_merged()
+        if self.sync_local:
+            self._sync_tick += 1
+            if self._sync_tick >= self.sync_every:
+                self._sync_tick = 0
+                self._sync_clones()
         self.state.retire(self._retired(active))
         return dispatched
+
+    def _sync_clones(self) -> None:
+        if not self.repos_root.is_dir():
+            return
+        for child in sorted(self.repos_root.iterdir()):
+            if not child.is_dir() or not (child / ".git").exists():
+                continue
+            try:
+                stats = sync_clone(child)
+            except Exception as e:
+                log.warning("sync failed for %s: %s", child, e)
+                continue
+            if stats["ff"] or stats["merged"] or stats["conflict"]:
+                log.info(
+                    "sync %s: ff=%s merged=%s conflict=%s",
+                    child.name,
+                    stats["ff"],
+                    ",".join(stats["merged"]) or "-",
+                    ",".join(stats["conflict"]) or "-",
+                )
 
     def _harvest_merged(self) -> int:
         since = self.state.harvest_since()
