@@ -132,6 +132,17 @@ def main() -> int:
         )
         return 1
 
+    sync_every_raw = os.getenv("REVIEW_WATCH_SYNC_EVERY", "12")
+    try:
+        sync_every = int(sync_every_raw)
+    except ValueError:
+        sync_every = 0
+    if sync_every < 1:
+        logging.getLogger("review-watch").error(
+            "REVIEW_WATCH_SYNC_EVERY must be a positive integer, got %r", sync_every_raw
+        )
+        return 1
+
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
     refresh_hook_artifact(repos_root)
@@ -148,7 +159,7 @@ def main() -> int:
         harvest,
         model=model,
         sync_local=os.getenv("REVIEW_WATCH_SYNC_LOCAL", "1") != "0",
-        sync_every=int(os.getenv("REVIEW_WATCH_SYNC_EVERY", "12")),
+        sync_every=sync_every,
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s

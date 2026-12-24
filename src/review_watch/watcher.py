@@ -193,9 +193,33 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     return bool(_git(cwd, "branch", "-D", branch))
 
 
+def _auto_merge_tree(cwd: Path, ours: str, theirs: str) -> str:
+    """Tree oid of a mechanical three-way merge, or "" if not cleanly reproducible."""
+    if not _merge_tree_supported(cwd):
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(cwd), "merge-tree", "--write-tree", ours, theirs],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return ""
+    if r.returncode != 0 or not r.stdout.strip():
+        return ""
+    return r.stdout.splitlines()[0].strip()
+
+
 def _only_auto_sync_merges(cwd: Path, tip: str, merged_head: str) -> bool:
     """True when commits on tip beyond merged_head and origin/HEAD are only
-    review-watch auto-sync merges (which rewrite the tip but carry no work)."""
+    mechanical two-parent merges, so deleting the branch loses no unique work.
+
+    Identity is proven by recomputing each merge with merge-tree and comparing
+    trees; commit messages are forgeable and never consulted, and a merge
+    carrying hand-resolved content fails the tree comparison.
+    """
     if not _git(cwd, "rev-parse", "--verify", merged_head).strip():
         return False
     remote_tip = _git(cwd, "rev-parse", "--verify", "refs/remotes/origin/HEAD").strip()
@@ -203,8 +227,10 @@ def _only_auto_sync_merges(cwd: Path, tip: str, merged_head: str) -> bool:
     extra = _git(cwd, "rev-list", tip, "--not", *exclude).split()
     for sha in extra:
         parents = _git(cwd, "rev-list", "--parents", "-n", "1", sha).split()
-        subject = _git(cwd, "log", "-1", "--format=%s", sha)
-        if len(parents) != 3 or not subject.strip().endswith("(review-watch auto-sync)"):
+        if len(parents) != 3:
+            return False
+        tree = _auto_merge_tree(cwd, parents[1], parents[2])
+        if not tree or tree != _git(cwd, "rev-parse", f"{sha}^{{tree}}").strip():
             return False
     return True
 
@@ -260,9 +286,21 @@ def sync_clone(cwd: Path) -> dict:
     if local_tip and local_tip != remote_tip and ffable:
         if default in checked_out:
             wt = checked_out[default]
-            clean = not _git(wt, "status", "--porcelain")
+            head_ref = _git(wt, "symbolic-ref", "--quiet", "--short", "HEAD").strip()
+            clean = head_ref == default and not _git(wt, "status", "--porcelain")
             if clean and _git_ok(wt, "merge", "--ff-only", remote, timeout=60):
-                stats["ff"] = True
+                landed = (
+                    _git(wt, "symbolic-ref", "--quiet", "--short", "HEAD").strip()
+                    == default
+                    and _git(wt, "rev-parse", "--verify", "HEAD").strip() == remote_tip
+                )
+                stats["ff"] = landed
+                if not landed:
+                    log.warning(
+                        "ff merge in %s did not land on %s; HEAD moved concurrently",
+                        wt,
+                        default,
+                    )
         elif _git_ok(cwd, "update-ref", f"refs/heads/{default}", remote_tip, local_tip):
             stats["ff"] = True
 
