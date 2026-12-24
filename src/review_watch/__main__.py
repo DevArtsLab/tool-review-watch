@@ -148,6 +148,7 @@ def main() -> int:
         harvest,
         model=model,
         sync_local=os.getenv("REVIEW_WATCH_SYNC_LOCAL", "1") != "0",
+        sync_every=int(os.getenv("REVIEW_WATCH_SYNC_EVERY", "12")),
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s

@@ -44,6 +44,8 @@ Settings resolve in order: process environment, repo `.env.local`, then the work
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto`                 | Bridge permission answering: `auto` allows, `readonly` rejects                                              |
 | `REVIEW_WATCH_LEGACY_MODE`     | unset                  | Mode to attribute pre-mode dedupe records to; unset keeps them unused                                       |
 | `REVIEW_WATCH_MODEL`           | unset                  | Model passed to each watcher Devin bridge session                                                           |
+| `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
+| `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
 
 A repo without a local checkout is cloned into the root automatically
 (disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped
