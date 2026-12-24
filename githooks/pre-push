@@ -109,7 +109,15 @@ def chain_repo_hook(push_input: str) -> int:
     except OSError:
         pass
     try:
-        r = subprocess.run([str(repo_hook), *sys.argv[1:]], input=push_input, text=True)
+        r = subprocess.run(
+            [str(repo_hook), *sys.argv[1:]], input=push_input, text=True, timeout=300
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            "review gate: chained repo hook timed out; failing closed",
+            file=sys.stderr,
+        )
+        return 1
     except OSError as e:
         print(
             f"review gate: chained repo hook failed ({e}); failing closed",

@@ -389,7 +389,10 @@ class TestRunGate:
         assert on_disk["review"] == [made[0][1].session_id]
         assert on_disk["fix"] == [made[1][1].session_id]
 
-    def test_stale_hook_artifact_rebuilt(self, repo, tmp_path):
+    def test_stale_hook_artifact_rebuilt(self, repo, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "review_watch.reviewfix._checkout_is_released", lambda *a, **k: True
+        )
         (tmp_path / ".workspace.json").write_text("{}")
         artifact = tmp_path / "scripts" / "githooks" / "pre-push"
         artifact.parent.mkdir(parents=True)

@@ -16,6 +16,7 @@ from .state import State
 log = logging.getLogger("review-watch")
 
 _BATCH = 15
+_DEFAULT_BRANCHES = ("main", "master")
 _TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 _HIDDEN = re.compile(r"```.*?```|`[^`\n]*`|<!--.*?-->", re.S)
@@ -164,6 +165,8 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     delete a branch checked out in any worktree.
     """
     if not branch or not merged_head:
+        return False
+    if branch in _DEFAULT_BRANCHES:
         return False
     if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD").strip():
         return False

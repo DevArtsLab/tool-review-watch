@@ -174,6 +174,26 @@ def _workspace_root(repo: Path) -> Path | None:
     return None
 
 
+def _checkout_is_released(root: Path) -> bool:
+    head = _git(root, "rev-parse", "HEAD", check=False).stdout.strip()
+    released = _git(
+        root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}", check=False
+    ).stdout.strip()
+    if not head or not released or head != released:
+        return False
+    dirty = _git(
+        root,
+        "status",
+        "--porcelain",
+        "--",
+        "githooks/pre-push",
+        "src/review_watch/pushscan.py",
+        "scripts/build_hook.py",
+        check=False,
+    ).stdout.strip()
+    return not dirty
+
+
 def refresh_hook_artifact(repo: Path) -> None:
     ws = _workspace_root(repo)
     if not ws:
@@ -181,8 +201,14 @@ def refresh_hook_artifact(repo: Path) -> None:
     artifact = ws / "scripts" / "githooks" / "pre-push"
     if not artifact.exists():
         return
-    builder = Path(__file__).resolve().parents[2] / "scripts" / "build_hook.py"
+    root = Path(__file__).resolve().parents[2]
+    builder = root / "scripts" / "build_hook.py"
     if not builder.exists():
+        return
+    if not _checkout_is_released(root):
+        log.info(
+            "skipping pre-push artifact rebuild; %s is not at pushed origin/HEAD", root
+        )
         return
     try:
         r = subprocess.run(
