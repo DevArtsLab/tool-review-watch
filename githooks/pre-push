@@ -31,23 +31,31 @@ def git_checked(*args: str) -> tuple[str, str]:
     return r.stdout, ""
 
 
+def remote_head(remote: str) -> str:
+    for line in git("ls-remote", "--symref", remote, "HEAD").splitlines():
+        parts = line.split()
+        if (
+            len(parts) == 3
+            and parts[0] == "ref:"
+            and parts[2] == "HEAD"
+            and parts[1].startswith("refs/heads/")
+        ):
+            return parts[1][len("refs/heads/"):]
+    return ""
+
+
 def remote_default(remote: str) -> str:
     candidates = []
     head = git("symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
     if head.startswith(f"{remote}/"):
         candidates.append(head[len(remote) + 1:])
     candidates.extend(cand for cand in DEFAULTS if cand not in candidates)
-    prefix = f"{remote}/"
-    tracked = [
-        ref[len(prefix):]
-        for ref in git("for-each-ref", "--format=%(refname:short)", f"refs/remotes/{remote}").splitlines()
-        if ref.startswith(prefix) and ref != f"{remote}/HEAD"
-    ]
-    if len(tracked) == 1 and tracked[0] not in candidates:
-        candidates.append(tracked[0])
     for cand in candidates:
         if git("rev-parse", "--verify", f"{remote}/{cand}^{{commit}}"):
             return cand
+    discovered = remote_head(remote)
+    if discovered and git("rev-parse", "--verify", f"{remote}/{discovered}^{{commit}}"):
+        return discovered
     return ""
 
 
@@ -182,7 +190,9 @@ def main() -> int:
             failures.append((name, "no review-fix attestation; run review-fix first"))
         elif att.get("verdict") != "clean" or not att.get("valid_for_push"):
             failures.append((name, "last review-fix run did not finish clean"))
-        elif att.get("head") != commit:
+        elif att.get("head") != commit and not (
+            is_tag and is_ancestor(commit, str(att.get("head") or "")) is True
+        ):
             failures.append((name, "commits changed since the review; rerun review-fix"))
         elif att.get("base") != base:
             failures.append((name, f"{default_ref} moved since the review; rerun review-fix"))

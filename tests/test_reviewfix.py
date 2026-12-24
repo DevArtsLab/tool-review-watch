@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 from review_watch.reviewfix import (
     Attestation,
     GateError,
+    _unhide_session,
     attestation_matches,
     diff_payload,
     inspect_repo,
@@ -95,26 +97,31 @@ def advance_origin_main(repo: Path, tmp_path: Path, name: str, fetch: bool = Tru
 
 
 class FakeBridge:
-    def __init__(self, replies):
+    def __init__(self, replies, die=False):
         self.replies = replies
+        self.die = die
         self.kwargs = None
         self.session_started = False
         self.session_id = f"fake-{id(self):x}"
+        self.alive = True
 
     def new_session(self):
         self.session_started = True
 
     def prompt(self, text, timeout=0):
         assert self.replies, "unexpected extra prompt"
-        return self.replies.pop(0)
+        reply = self.replies.pop(0)
+        if self.die:
+            self.alive = False
+        return reply
 
     def close(self):
         pass
 
 
-def fake_factory(replies, made):
+def fake_factory(replies, made, die_agent_types=()):
     def factory(cwd, **kw):
-        bridge = FakeBridge(replies)
+        bridge = FakeBridge(replies, die=kw.get("agent_type") in die_agent_types)
         made.append((kw, bridge))
         return bridge
 
@@ -367,7 +374,7 @@ class TestRunGate:
         assert rc == 0
         att = read_attestation(inspect_repo(repo).git_dir)
         assert att["sessions"] == {
-            "review": [made[0][1].session_id, made[2][1].session_id],
+            "review": [made[0][1].session_id],
             "fix": [made[1][1].session_id],
         }
 
@@ -379,9 +386,22 @@ class TestRunGate:
         runs = list((inspect_repo(repo).git_dir / "review-fix" / "runs").iterdir())
         assert len(runs) == 1
         on_disk = json.loads((runs[0] / "sessions.json").read_text())
-        review_sids = [made[0][1].session_id, made[2][1].session_id, made[4][1].session_id]
-        assert on_disk["review"] == review_sids
-        assert on_disk["fix"] == [made[1][1].session_id, made[3][1].session_id]
+        assert on_disk["review"] == [made[0][1].session_id]
+        assert on_disk["fix"] == [made[1][1].session_id]
+
+    def test_dead_review_bridge_respawns_next_round(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, FINDINGS]
+        rc = run_gate(
+            repo,
+            max_rounds=2,
+            bridge_factory=fake_factory(replies, made, die_agent_types=("review",)),
+        )
+        assert rc == 1
+        runs = list((inspect_repo(repo).git_dir / "review-fix" / "runs").iterdir())
+        on_disk = json.loads((runs[0] / "sessions.json").read_text())
+        assert on_disk["review"] == [made[0][1].session_id, made[2][1].session_id]
+        assert on_disk["fix"] == [made[1][1].session_id]
 
 
 def run_hook(repo: Path, stdin_text: str):
@@ -520,6 +540,20 @@ class TestPrePushHook:
         r = run_hook(repo, f"refs/tags/v1 {sha} refs/tags/v1 {'0' * 40}\n")
         assert r.returncode == 0, r.stderr
 
+    def test_tag_of_earlier_reviewed_commit_allowed(self, repo):
+        older = git(repo, "rev-parse", "feat/work")
+        commit(repo, "more.txt", "more\n", "more work")
+        self.arm(repo)
+        r = run_hook(repo, f"refs/tags/v-old {older} refs/tags/v-old {'0' * 40}\n")
+        assert r.returncode == 0, r.stderr
+
+    def test_tag_of_unreviewed_commit_blocked(self, repo):
+        self.arm(repo)
+        newer = commit(repo, "more.txt", "more\n", "more work")
+        r = run_hook(repo, f"refs/tags/v-new {newer} refs/tags/v-new {'0' * 40}\n")
+        assert r.returncode == 1
+        assert "commits changed" in r.stderr
+
     def test_remote_head_missing_uses_single_tracked_branch(self, init_fetch_repo):
         repo = init_fetch_repo
         sha = git(repo, "rev-parse", "feat/work")
@@ -529,6 +563,30 @@ class TestPrePushHook:
             repo, f"refs/heads/feat/work {sha} refs/heads/feat/work {'0' * 40}\n"
         )
         assert r.returncode == 0, r.stderr
+
+    def test_sparse_fetch_does_not_anchor_default(self, tmp_path):
+        bare = tmp_path / "origin.git"
+        git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+        seed = tmp_path / "seed"
+        subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+        configure(seed)
+        commit(seed, "base.txt", "base\n", "base")
+        git(seed, "push", "origin", "main")
+        git(seed, "checkout", "-b", "feat/x")
+        commit(seed, "feat.txt", "feat\n", "feat")
+        git(seed, "push", "origin", "feat/x")
+
+        r = tmp_path / "repo"
+        git(tmp_path, "init", str(r))
+        configure(r)
+        git(r, "remote", "add", "origin", str(bare))
+        git(r, "fetch", "origin", "refs/heads/feat/x:refs/remotes/origin/feat/x")
+        git(r, "checkout", "-b", "feat/x", "origin/feat/x")
+        commit(r, "more.txt", "more\n", "more")
+        sha = git(r, "rev-parse", "HEAD")
+        res = run_hook(r, f"refs/heads/feat/x {sha} refs/heads/feat/x {'0' * 40}\n")
+        assert res.returncode == 1
+        assert "default branch" in res.stderr
 
     def test_local_default_fallback(self, repo):
         git(repo, "update-ref", "-d", "refs/remotes/origin/HEAD")
@@ -641,6 +699,47 @@ class TestHistoryScan:
         r = run_hook(repo, f"refs/heads/feat/work {dead} refs/heads/feat/work {'0' * 40}\n")
         assert r.returncode == 1
         assert "not a commit" in r.stderr
+
+
+class TestUnhideSession:
+    def _sessions_db(self, tmp_path: Path) -> Path:
+        db = tmp_path / "sessions.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, hidden INTEGER)")
+        con.commit()
+        con.close()
+        return db
+
+    def _hidden(self, db: Path, session_id: str) -> int:
+        con = sqlite3.connect(db)
+        row = con.execute("SELECT hidden FROM sessions WHERE id=?", (session_id,)).fetchone()
+        con.close()
+        return row[0]
+
+    def test_unhides_hidden_session(self, tmp_path):
+        db = self._sessions_db(tmp_path)
+        con = sqlite3.connect(db)
+        con.execute("INSERT INTO sessions VALUES ('s1', 1)")
+        con.commit()
+        con.close()
+        _unhide_session("s1", db=db)
+        assert self._hidden(db, "s1") == 0
+
+    def test_missing_row_warns_after_retries(self, tmp_path, caplog):
+        db = self._sessions_db(tmp_path)
+        with caplog.at_level("WARNING", logger="review-fix"):
+            _unhide_session("absent", db=db)
+        assert "not found" in caplog.text
+
+    def test_unexpected_schema_warns(self, tmp_path, caplog):
+        db = tmp_path / "sessions.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE sessions (id TEXT)")
+        con.commit()
+        con.close()
+        with caplog.at_level("WARNING", logger="review-fix"):
+            _unhide_session("s1", db=db)
+        assert "schema is unexpected" in caplog.text
 
 
 def self_arm(repo: Path):

@@ -85,9 +85,8 @@ the wrapper and the deployed hook), per-clone overrides in
 `warn_patterns` matches) are push blockers by default; set `public: false` in
 either file to demote them to warnings.
 
-The hook blocks feature-branch pushes without a fresh clean attestation;
-Uncommitted work is never
-merged or committed by the gate: with a dirty tree the default-branch merge is
+The hook blocks feature-branch pushes without a fresh clean attestation.
+Uncommitted work is never merged or committed by the gate: with a dirty tree the default-branch merge is
 skipped, the working-tree diff joins the review, and the attestation is marked
 not valid for push until everything is committed and the branch is up to date.
 

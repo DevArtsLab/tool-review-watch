@@ -75,6 +75,20 @@ def _out(repo: Path, *args: str) -> str:
     return _git(repo, *args).stdout.strip()
 
 
+def _remote_head(repo: Path) -> str:
+    r = _git(repo, "ls-remote", "--symref", "origin", "HEAD", check=False)
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if (
+            len(parts) == 3
+            and parts[0] == "ref:"
+            and parts[2] == "HEAD"
+            and parts[1].startswith("refs/heads/")
+        ):
+            return parts[1][len("refs/heads/"):]
+    return ""
+
+
 def _remote_default(repo: Path) -> str:
     candidates = []
     r = _git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False)
@@ -82,22 +96,22 @@ def _remote_default(repo: Path) -> str:
     if r.returncode == 0 and head.startswith("origin/"):
         candidates.append(head[len("origin/"):])
     candidates.extend(c for c in DEFAULT_BRANCHES if c not in candidates)
-    prefix = "origin/"
-    tracked = [
-        ref[len(prefix):]
-        for ref in _git(
-            repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"
-        ).stdout.splitlines()
-        if ref.startswith(prefix) and ref != "origin/HEAD"
-    ]
-    if len(tracked) == 1 and tracked[0] not in candidates:
-        candidates.append(tracked[0])
     for cand in candidates:
         if (
             _git(repo, "rev-parse", "--verify", f"origin/{cand}^{{commit}}", check=False).returncode
             == 0
         ):
             return cand
+    discovered = _remote_head(repo)
+    if discovered:
+        _git(repo, "fetch", "origin", discovered, check=False)
+        if (
+            _git(
+                repo, "rev-parse", "--verify", f"origin/{discovered}^{{commit}}", check=False
+            ).returncode
+            == 0
+        ):
+            return discovered
     return ""
 
 
@@ -308,12 +322,7 @@ End your reply with exactly one fenced json block, no text after it:
 ```"""
 
 
-def _unhide_session(session_id: str | None) -> None:
-    if not session_id:
-        return
-    db = Path.home() / ".local/share/devin/cli/sessions.db"
-    if not db.exists():
-        return
+def _unhide_once(db: Path, session_id: str) -> bool | None:
     try:
         with closing(sqlite3.connect(db, timeout=2)) as con:
             columns = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
@@ -324,13 +333,27 @@ def _unhide_session(session_id: str | None) -> None:
                     sorted(columns),
                     session_id,
                 )
-                return
+                return None
             cur = con.execute("UPDATE sessions SET hidden=0 WHERE id=?", (session_id,))
             con.commit()
-            if cur.rowcount == 0:
-                log.warning("session %s not found in sessions.db", session_id)
+            return cur.rowcount > 0
     except sqlite3.Error as e:
         log.warning("could not unhide session %s: %s", session_id, e)
+        return None
+
+
+def _unhide_session(session_id: str | None, db: Path | None = None) -> None:
+    if not session_id:
+        return
+    db = db or Path.home() / ".local/share/devin/cli/sessions.db"
+    if not db.exists():
+        return
+    for attempt in range(4):
+        if _unhide_once(db, session_id) is not False:
+            return
+        if attempt < 3:
+            time.sleep(0.5)
+    log.warning("session %s not found in sessions.db", session_id)
 
 
 @dataclass
@@ -396,6 +419,7 @@ def run_gate(
     max_rounds: int = MAX_ROUNDS,
     dry_run: bool = False,
     bridge_factory=None,
+    model: str | None = None,
 ) -> int:
     state = inspect_repo(repo)
     if state.on_default:
@@ -435,23 +459,29 @@ def run_gate(
     rounds = 0
     verdict = ""
     started = time.time()
+    reviewer = None
+    fixer = None
+
+    def _spawn(kind: str, **kw):
+        bridge = factory(state.repo, model=model, **kw)
+        bridge.new_session()
+        sid = getattr(bridge, "session_id", None)
+        sessions[kind].append(sid)
+        _unhide_session(sid)
+        return bridge
 
     try:
         for round_no in range(1, max_rounds + 1):
             rounds = round_no
             log.info("round %d/%d: reviewing", round_no, max_rounds)
-            reviewer = factory(state.repo, permission_mode="readonly", agent_type="review")
-            sid = None
+            if reviewer is None or not getattr(reviewer, "alive", True):
+                if reviewer is not None:
+                    reviewer.close()
+                reviewer = _spawn("review", permission_mode="readonly", agent_type="review")
             try:
-                reviewer.new_session()
-                sid = getattr(reviewer, "session_id", None)
-                sessions["review"].append(sid)
                 reply = reviewer.prompt(review_prompt(state, payload), timeout=1800)
             except AcpError as e:
                 raise GateError(f"review session failed: {e}") from None
-            finally:
-                reviewer.close()
-                _unhide_session(sid)
             (run_dir / f"round-{round_no}-review.md").write_text(reply)
             result = parse_verdict(reply)
             verdict = result["verdict"]
@@ -463,24 +493,23 @@ def run_gate(
                 break
 
             log.info("round %d: fixing", round_no)
-            fixer = factory(state.repo, permission_mode="auto")
-            sid = None
+            if fixer is None or not getattr(fixer, "alive", True):
+                if fixer is not None:
+                    fixer.close()
+                fixer = _spawn("fix", permission_mode="auto")
             try:
-                fixer.new_session()
-                sid = getattr(fixer, "session_id", None)
-                sessions["fix"].append(sid)
                 fix_reply = fixer.prompt(fix_prompt(findings, round_no), timeout=2400)
             except AcpError as e:
                 raise GateError(f"fix session failed: {e}") from None
-            finally:
-                fixer.close()
-                _unhide_session(sid)
             (run_dir / f"round-{round_no}-fix.md").write_text(fix_reply)
 
             state = inspect_repo(state.repo)
             state.synced = was_synced
             payload, diff_hash = diff_payload(state)
     finally:
+        for bridge in (reviewer, fixer):
+            if bridge is not None:
+                bridge.close()
         try:
             (run_dir / "sessions.json").write_text(json.dumps(sessions, indent=2) + "\n")
         except OSError as e:
