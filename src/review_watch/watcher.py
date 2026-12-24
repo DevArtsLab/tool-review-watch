@@ -140,6 +140,43 @@ def _instruction(repo: str, number: int, branch: str, comments: list) -> str:
     )
 
 
+def _git(repo: Path, *args: str, timeout: int = 30) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
+    """Delete one local branch whose tip matches its merged PR head.
+
+    Squash merges defeat git cherry patch-equivalence, so the safe identity
+    test is the PR head sha itself: every commit on the branch went through
+    the merged PR. Worktree-safe: no checkout or pull, and git refuses to
+    delete a branch checked out in any worktree.
+    """
+    if not branch or not merged_head:
+        return False
+    if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD"):
+        return False
+    tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+    if not tip or tip != merged_head:
+        return False
+    _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
+    r = subprocess.run(
+        ["git", "-C", str(cwd), "branch", "-D", branch],
+        capture_output=True,
+        text=True,
+    )
+    return r.returncode == 0
+
+
 class Watcher:
     def __init__(
         self,
@@ -290,6 +327,15 @@ class Watcher:
             if not blocked:
                 newest = max(newest, merged_at)
             dispatched += 1
+            clone = self.repos_root / repo.split("/", 1)[1]
+            if clone.is_dir() and not self.dry_run:
+                try:
+                    if sweep_merged_branch(
+                        clone, pr.get("headRefName") or "", pr.get("headRefOid") or ""
+                    ):
+                        log.info("swept merged branch %s in %s", pr.get("headRefName"), clone)
+                except Exception as e:
+                    log.warning("sweep failed for %s: %s", clone, e)
         if not self.dry_run and newest > since:
             self.state.set_harvest_since(newest)
         return dispatched

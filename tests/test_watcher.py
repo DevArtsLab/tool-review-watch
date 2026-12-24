@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -441,3 +442,64 @@ class TestHarvestResult:
         assert _harvest_result('```json\n{"lessons_written": "two"}\n```') is None
         assert _harvest_result('```json\n{"lessons_written": -1}\n```') is None
         assert _harvest_result('```json\n{"lessons_written": true}\n```') is None
+
+
+def _init_repo(path):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
+    git("config", "user.email", "t@t.t")
+    git("config", "user.name", "t")
+    (path / "f").write_text("1")
+    git("add", "f")
+    git("commit", "-m", "init")
+    return git
+
+
+def test_sweep_deletes_branch_matching_merged_head(tmp_path):
+    from review_watch.watcher import sweep_merged_branch
+
+    git = _init_repo(tmp_path)
+    git("checkout", "-b", "feat")
+    (tmp_path / "f").write_text("2")
+    git("commit", "-am", "feat work")
+    tip = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
+    ).stdout.strip()
+    git("checkout", "main")
+    assert sweep_merged_branch(tmp_path, "feat", tip)
+    gone = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "--verify", "refs/heads/feat"],
+        capture_output=True,
+    )
+    assert gone.returncode != 0
+
+
+def test_sweep_keeps_branch_with_post_merge_commits(tmp_path):
+    from review_watch.watcher import sweep_merged_branch
+
+    git = _init_repo(tmp_path)
+    git("checkout", "-b", "feat")
+    (tmp_path / "f").write_text("2")
+    git("commit", "-am", "feat work")
+    merged_head = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
+    ).stdout.strip()
+    (tmp_path / "f").write_text("3")
+    git("commit", "-am", "post merge work")
+    git("checkout", "main")
+    assert not sweep_merged_branch(tmp_path, "feat", merged_head)
+
+
+def test_sweep_never_deletes_current_branch(tmp_path):
+    from review_watch.watcher import sweep_merged_branch
+
+    git = _init_repo(tmp_path)
+    git("checkout", "-b", "feat")
+    tip = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
+    ).stdout.strip()
+    assert not sweep_merged_branch(tmp_path, "feat", tip)
