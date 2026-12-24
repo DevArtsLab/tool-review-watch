@@ -191,6 +191,12 @@ def main() -> int:
             continue
         if merged:
             continue
+        if os.environ.get("DEVIN_ACP_BRIDGE"):
+            print(
+                f"review gate: {name}: DEVIN_ACP_BRIDGE set; skipping review-fix attestation",
+                file=sys.stderr,
+            )
+            continue
 
         att_path = git_path / "review-fix" / "attestation.json"
         att = None

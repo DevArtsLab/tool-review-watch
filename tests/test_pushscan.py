@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -68,7 +69,11 @@ class TestSecretScan:
 
 class TestFileGate:
     @pytest.mark.parametrize(
-        "name", [".env", ".env.local", "cert.pem", "id.key", ".DS_Store", "Thumbs.db"]
+        "name",
+        [
+            ".env", ".envrc", ".env.local", ".env.production",
+            "cert.pem", "id.key", ".DS_Store", "Thumbs.db",
+        ],
     )
     def test_forbidden(self, name):
         assert forbidden_filename(name)
@@ -317,13 +322,14 @@ class TestWrapperGate:
 
 
 class TestHookScan:
-    def push_line(self, repo: Path, branch="feat/work") -> str:
+    def push_line(self, repo: Path, branch="feat/work", remote_sha=None) -> str:
         sha = git(repo, "rev-parse", branch)
-        return f"refs/heads/{branch} {sha} refs/heads/{branch} {'0' * 40}\n"
+        return f"refs/heads/{branch} {sha} refs/heads/{branch} {remote_sha or '0' * 40}\n"
 
-    def run_hook(self, repo: Path, stdin_text: str):
+    def run_hook(self, repo: Path, stdin_text: str, env=None):
         return subprocess.run(
-            [sys.executable, str(HOOK)], input=stdin_text, capture_output=True, text=True, cwd=repo
+            [sys.executable, str(HOOK)], input=stdin_text, capture_output=True, text=True,
+            cwd=repo, env=env,
         )
 
     def arm(self, repo: Path):
@@ -348,4 +354,24 @@ class TestHookScan:
         commit(repo, "ok.txt", "fine\n", "ok")
         self.arm(repo)
         r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 0, r.stderr
+
+    def test_acp_bridge_push_skips_attestation(self, repo):
+        commit(repo, "ok.txt", "fine\n", "ok")
+        env = {**os.environ, "DEVIN_ACP_BRIDGE": "1"}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 0, r.stderr
+
+    def test_acp_bridge_push_still_scans(self, repo):
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
+        env = {**os.environ, "DEVIN_ACP_BRIDGE": "1"}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 1
+        assert "content scan" in r.stderr
+
+    def test_already_pushed_content_out_of_scan_range(self, repo):
+        leak_sha = commit(repo, "leak.txt", "see " + MAC_USER_PATH + "\n", "old leak")
+        commit(repo, "ok.txt", "fine\n", "ok")
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo, remote_sha=leak_sha))
         assert r.returncode == 0, r.stderr

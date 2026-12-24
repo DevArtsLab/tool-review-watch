@@ -62,7 +62,7 @@ PLACEHOLDER_RE = re.compile(
 
 FORBIDDEN_EXACT = {".ds_store", "thumbs.db", "desktop.ini"}
 FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
-ENV_RE = re.compile(r"^\.env(\..+)?$")
+ENV_RE = re.compile(r"^\.env(rc|\..+)?$")
 ENV_ALLOWED = re.compile(r"^\.env\.(example|sample|template|tpl|dist)$")
 
 ABS_PATH_RE = re.compile("/" + r"(?:Users|home)/[^/\s]+/")
