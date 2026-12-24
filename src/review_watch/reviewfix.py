@@ -176,12 +176,15 @@ def _workspace_root(repo: Path) -> Path | None:
 
 def _checkout_is_released(root: Path) -> bool:
     head = _git(root, "rev-parse", "HEAD", check=False).stdout.strip()
-    released = _git(
-        root, "rev-parse", "--verify", "@{upstream}^{commit}", check=False
-    ).stdout.strip()
-    if not released:
+    released = ""
+    default = _remote_default(root)
+    if default:
         released = _git(
-            root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}", check=False
+            root,
+            "rev-parse",
+            "--verify",
+            f"refs/remotes/origin/{default}^{{commit}}",
+            check=False,
         ).stdout.strip()
     if not head or not released or head != released:
         return False
@@ -227,10 +230,18 @@ def refresh_hook_artifact(repo: Path) -> None:
     if r.returncode != 0:
         log.warning("pre-push artifact rebuild failed: %s", r.stderr.strip())
         return
-    if r.stdout.encode() == artifact.read_bytes():
+    tmp = artifact.parent / (artifact.name + ".tmp")
+    try:
+        if r.stdout.encode() == artifact.read_bytes():
+            return
+        tmp.write_text(r.stdout)
+        tmp.chmod(artifact.stat().st_mode | 0o111)
+        tmp.replace(artifact)
+    except OSError as e:
+        log.warning("could not deploy pre-push artifact at %s: %s", artifact, e)
+        with suppress(OSError):
+            tmp.unlink()
         return
-    artifact.write_text(r.stdout)
-    artifact.chmod(artifact.stat().st_mode | 0o111)
     log.info("rebuilt deployed pre-push artifact at %s", artifact)
 
 
@@ -315,9 +326,9 @@ def _remote_branch_ref(state: GitState) -> str:
 def scan_payload(state: GitState) -> str:
     scan_base = _remote_branch_ref(state) or state.default_ref
     history = _git(
-        state.repo, "log", "-p", "--cc", "--format=", f"{scan_base}..HEAD"
+        state.repo, "log", "-p", "--cc", "--no-renames", "--format=", f"{scan_base}..HEAD"
     ).stdout
-    working = _git(state.repo, "diff", "HEAD").stdout if state.dirty else ""
+    working = _git(state.repo, "diff", "--no-renames", "HEAD").stdout if state.dirty else ""
     if history and working:
         return history + "\n" + working
     return history or working
@@ -464,18 +475,22 @@ def _unhide_session(
     if not db.exists():
         return
     missing = False
+    last_error: sqlite3.Error | None = None
     for attempt in range(attempts):
         try:
             result = _unhide_once(db, session_id)
         except sqlite3.Error as e:
             missing = False
-            log.warning("could not unhide session %s: %s", session_id, e)
+            last_error = e
         else:
             if result is not False:
                 return
             missing = True
+            last_error = None
         if attempt < attempts - 1:
             time.sleep(delay)
+    if last_error is not None:
+        log.warning("could not unhide session %s: %s", session_id, last_error)
     if missing and warn_missing:
         log.warning("session %s not found in sessions.db", session_id)
 

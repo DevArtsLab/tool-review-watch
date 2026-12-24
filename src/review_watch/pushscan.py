@@ -136,6 +136,11 @@ def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]]]:
         if line.startswith("deleted file mode"):
             deleted = True
             continue
+        if line.startswith(("rename from ", "copy from ")):
+            source = _unquote_path(line.split(" ", 2)[2].strip())
+            if source and source not in paths:
+                paths.append(source)
+            continue
         if not hunk_started and line.startswith("+++ "):
             target = _unquote_path(line[4:].strip())
             if target == "/dev/null":
@@ -260,7 +265,9 @@ def summarize(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
 def _git_diff(repo: Path, *args: str) -> str:
     import subprocess
 
-    r = subprocess.run(["git", "diff", *args], capture_output=True, text=True, cwd=repo)
+    r = subprocess.run(
+        ["git", "diff", "--no-renames", *args], capture_output=True, text=True, cwd=repo
+    )
     return r.stdout if r.returncode == 0 else ""
 
 

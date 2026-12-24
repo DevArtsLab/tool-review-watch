@@ -144,10 +144,21 @@ def main() -> int:
         if default:
             default_ref = f"refs/heads/{default}"
     if not default:
+        discovered = remote_head(remote)
+        if discovered:
+            hint = (
+                f"remote default is {discovered}; "
+                f"run 'git fetch {remote} {discovered}' to create the tracking ref, "
+                f"then 'git remote set-head {remote} --auto'"
+            )
+        else:
+            hint = (
+                f"run 'git fetch {remote}', then 'git remote set-head {remote} --auto' "
+                "(set-head needs the remote-tracking ref a fetch creates)"
+            )
         print(
             f"review gate: no local or remote default branch found for push remote {remote}; "
-            f"run 'git remote set-head {remote} --auto' or fetch a main/master branch, then retry; "
-            "failing closed",
+            f"{hint}, then retry; failing closed",
             file=sys.stderr,
         )
         return 1
@@ -175,7 +186,7 @@ def main() -> int:
 
         scan_base = remote_sha if remote_sha != ZERO else base
         scan_out, scan_err = git_checked(
-            "log", "-p", "--cc", "--format=", f"{scan_base}..{commit}"
+            "log", "-p", "--cc", "--no-renames", "--format=", f"{scan_base}..{commit}"
         )
         if scan_err:
             failures.append((name, f"scan failed ({scan_err}); failing closed"))
