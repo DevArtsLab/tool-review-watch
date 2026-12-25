@@ -75,8 +75,14 @@ class State:
             self.data.pop("lessons_publish", None)
         self.save()
 
+    def _backoff(self) -> dict:
+        backoff = self.data.get("backoff")
+        if not isinstance(backoff, dict):
+            backoff = self.data["backoff"] = {}
+        return backoff
+
     def dispatch_ready(self, pr_key: str) -> bool:
-        entry = self.data.get("backoff", {}).get(pr_key)
+        entry = self._backoff().get(pr_key)
         stamp = entry.get("next_attempt") if isinstance(entry, dict) else None
         if not stamp:
             return True
@@ -87,18 +93,18 @@ class State:
         return nxt <= datetime.now(UTC)
 
     def backoff_dispatch(self, pr_key: str) -> None:
-        entry = self.data.setdefault("backoff", {}).get(pr_key, {})
-        failures = entry.get("failures")
+        entry = self._backoff().get(pr_key)
+        failures = entry.get("failures") if isinstance(entry, dict) else None
         failures = failures + 1 if isinstance(failures, int) else 1
         delay = min(_DISPATCH_BACKOFF_BASE * 2 ** (failures - 1), _DISPATCH_BACKOFF_CAP)
-        self.data["backoff"][pr_key] = {
+        self._backoff()[pr_key] = {
             "failures": failures,
             "next_attempt": _stamp(datetime.now(UTC) + timedelta(seconds=delay)),
         }
         self.save()
 
     def clear_backoff(self, pr_key: str) -> None:
-        backoff = self.data.get("backoff", {})
+        backoff = self._backoff()
         if backoff.pop(pr_key, None) is None:
             return
         if not backoff:
@@ -109,7 +115,7 @@ class State:
         dead = [k for k in keys if k in self.data]
         for key in dead:
             del self.data[key]
-        backoff = self.data.get("backoff", {})
+        backoff = self._backoff()
         stale = [k for k in keys if k in backoff]
         for key in stale:
             del backoff[key]

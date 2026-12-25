@@ -383,6 +383,43 @@ def test_keeps_worktree_for_open_pr(tmp_path, monkeypatch):
     assert wt.exists()
 
 
+def test_prunes_orphaned_worktree_without_source(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    wt = data_dir / "worktrees" / "repo" / "pr-7"
+    wt.mkdir(parents=True)
+    (wt / "stale.txt").write_text("x")
+    state = State(data_dir / "state.json")
+    monkeypatch.setattr(gh, "open_prs", lambda o: [])
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "MERGED")
+    w = watcher.Watcher("o", tmp_path, state)
+    w.poll_once()
+    assert not wt.exists()
+
+
+def test_dry_run_keeps_stale_worktrees(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    wt = data_dir / "worktrees" / "repo" / "pr-7"
+    wt.mkdir(parents=True)
+    state = State(data_dir / "state.json")
+    monkeypatch.setattr(gh, "open_prs", lambda o: [])
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "MERGED")
+    w = watcher.Watcher("o", tmp_path, state, dry_run=True)
+    w.poll_once()
+    assert wt.exists()
+
+
+def test_malformed_backoff_state_recovered(tmp_path, monkeypatch):
+    seed = _state(tmp_path)
+    seed.data["backoff"] = "oops"
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "MERGED")
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs=[], org="o")
+    w.state = seed
+    assert seed.dispatch_ready("o/b#1@auto")
+    seed.backoff_dispatch("o/b#1@auto")
+    assert isinstance(seed.data["backoff"], dict)
+    assert not seed.dispatch_ready("o/b#1@auto")
+
+
 def test_readonly_marks_do_not_block_auto(tmp_path, monkeypatch):
     _Bridge.prompts = []
     state = _state(tmp_path)

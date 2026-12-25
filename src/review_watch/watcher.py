@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
@@ -153,15 +154,19 @@ def _prepare_pr_worktree(
         log.warning("could not resolve git common dir for %s", source)
         return None
     if worktree.exists():
-        if not (worktree / ".git").exists():
-            log.warning("worktree path exists but is not a git worktree: %s", worktree)
-            return None
-        worktree_common = _git(worktree, "rev-parse", "--git-common-dir").strip()
-        if not worktree_common or _git_path(
-            worktree, worktree_common
-        ) != _git_path(source, source_common):
-            log.warning("worktree %s does not belong to %s", worktree, source)
-            return None
+        stale = not (worktree / ".git").exists()
+        if not stale:
+            worktree_common = _git(worktree, "rev-parse", "--git-common-dir").strip()
+            stale = not worktree_common or _git_path(
+                worktree, worktree_common
+            ) != _git_path(source, source_common)
+        if stale:
+            log.warning("discarding stale machine worktree %s", worktree)
+            shutil.rmtree(worktree, ignore_errors=True)
+            if worktree.exists():
+                log.warning("could not remove stale worktree %s", worktree)
+                return None
+    if worktree.exists():
         dirty = bool(_git(worktree, "status", "--porcelain"))
         head = _git(worktree, "rev-parse", "--verify", "HEAD").strip()
         if not dirty and head and head != remote_head:
@@ -639,7 +644,8 @@ class Watcher:
                 self._sync_tick = 0
                 self._sync_clones()
         self.state.retire(self._retired(active))
-        self._prune_worktrees(active)
+        if not self.dry_run:
+            self._prune_worktrees(active)
         return dispatched
 
     def _drop_bridge(self, cwd: str) -> None:
@@ -671,10 +677,17 @@ class Watcher:
             except Exception as e:
                 log.warning("prune state check failed for %s: %s", wt, e)
                 continue
-            if source is None:
-                log.warning("cannot resolve owning clone for %s; leaving on disk", wt)
-                continue
-            if not _git_ok(source, "worktree", "remove", "--force", str(wt), timeout=60):
+            if source is not None:
+                removed = _git_ok(
+                    source, "worktree", "remove", "--force", str(wt), timeout=60
+                )
+            else:
+                try:
+                    shutil.rmtree(wt)
+                    removed = True
+                except OSError:
+                    removed = False
+            if not removed:
                 log.warning("worktree remove failed for %s", wt)
                 continue
             log.info("pruned worktree %s", wt)
