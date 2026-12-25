@@ -105,7 +105,7 @@ def thread_comments(thread_id: str, before: str | None) -> dict:
 
 
 _PR_QUEUE_STATE = """
-query($owner: String!, $name: String!, $pr: Int!) {
+query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
       state
@@ -118,8 +118,9 @@ query($owner: String!, $name: String!, $pr: Int!) {
       baseRefName
       mergeStateStatus
       reviewDecision
-      reviewThreads(first: 100) {
+      reviewThreads(first: 100, after: $cursor) {
         nodes { isResolved }
+        pageInfo { hasNextPage endCursor }
       }
       commits(last: 1) {
         nodes { commit { statusCheckRollup { state } } }
@@ -132,7 +133,20 @@ query($owner: String!, $name: String!, $pr: Int!) {
 
 def pr_queue_state(repo: str, number: int) -> dict:
     owner, name = repo.split("/", 1)
-    return _graphql(_PR_QUEUE_STATE, owner=owner, name=name, pr=number)["repository"]["pullRequest"]
+    pr: dict = {}
+    threads: list[dict] = []
+    cursor = None
+    while True:
+        pr = _graphql(_PR_QUEUE_STATE, owner=owner, name=name, pr=number, cursor=cursor or "")[
+            "repository"
+        ]["pullRequest"]
+        conn = pr["reviewThreads"]
+        threads.extend(conn["nodes"])
+        if not conn["pageInfo"]["hasNextPage"]:
+            break
+        cursor = conn["pageInfo"]["endCursor"]
+    pr["reviewThreads"] = {"nodes": threads}
+    return pr
 
 
 _PR_STATE = """

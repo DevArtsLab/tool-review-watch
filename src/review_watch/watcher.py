@@ -738,6 +738,33 @@ class Watcher:
 
         dispatched = 0
         for repo, candidates in sorted(by_repo.items()):
+            details: dict[int, dict] = {}
+            for pr in candidates:
+                number = pr.get("number")
+                if not isinstance(number, int):
+                    continue
+                try:
+                    detail = gh.pr_queue_state(repo, number)
+                except Exception as e:
+                    log.warning(
+                        "merge queue state failed for %s#%s: %s", repo, number, e
+                    )
+                    continue
+                if detail and _queue_needs_agent(detail):
+                    details[number] = detail
+            if not details:
+                continue
+            if self.dry_run:
+                for number in sorted(details):
+                    detail = details[number]
+                    log.info(
+                        "dry-run merge queue %s#%s state=%s checks=%s",
+                        repo,
+                        number,
+                        detail.get("mergeStateStatus") or "UNKNOWN",
+                        _queue_check_state(detail) or "NONE",
+                    )
+                continue
             source = _clone_path(repo, self.repos_root, self.auto_clone)
             if not source:
                 log.warning("merge queue has no local checkout for %s", repo)
@@ -745,19 +772,13 @@ class Watcher:
             ordered = _queue_order(source, candidates)
             if not ordered:
                 continue
-            pr = ordered[0]
-            number = pr.get("number")
+            number = ordered[0].get("number")
             if not isinstance(number, int):
                 continue
+            detail = details.get(number)
+            if not detail:
+                continue
             key = f"{repo}#{number}"
-            try:
-                detail = gh.pr_queue_state(repo, number)
-            except Exception as e:
-                log.warning("merge queue state failed for %s: %s", key, e)
-                continue
-            if not detail or not _queue_needs_agent(detail):
-                continue
-
             branch = detail.get("headRefName") or ""
             base = detail.get("baseRefName") or ""
             head = detail.get("headRefOid") or ""
@@ -765,14 +786,6 @@ class Watcher:
             check_state = _queue_check_state(detail) or "NONE"
             if not (_safe_branch(branch) and _safe_branch(base) and head):
                 log.warning("merge queue refusing unsafe refs for %s", key)
-                continue
-            if self.dry_run:
-                log.info(
-                    "dry-run merge queue %s state=%s checks=%s",
-                    key,
-                    merge_state,
-                    check_state,
-                )
                 continue
             queue_key = _queue_key(repo, number, head, self.permission_mode)
             prefix = f"queue:{repo}:{number}:"
@@ -1002,6 +1015,20 @@ class Watcher:
                 log.warning("state check failed for %s: %s", key, e)
                 continue
             if merged:
+                retired.add(key)
+        for key in self.state.data.get("backoff", {}):
+            parts = key.split(":")
+            if len(parts) != 5 or parts[0] != "queue":
+                continue
+            repo, num = parts[1], parts[2]
+            if f"{repo}#{num}" in active or repo.split("/", 1)[0] != self.org:
+                continue
+            try:
+                open_ = gh.pr_state(repo, int(num)) == "OPEN"
+            except Exception as e:
+                log.warning("state check failed for %s: %s", key, e)
+                continue
+            if not open_:
                 retired.add(key)
         return retired
 
