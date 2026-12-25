@@ -47,6 +47,23 @@ class State:
         self.data["harvest_since"] = ts
         self.save()
 
+    def lessons_publish(self) -> dict:
+        state = self.data.get("lessons_publish", {})
+        return state if isinstance(state, dict) else {}
+
+    def set_lessons_publish(self, **fields) -> None:
+        state = self.lessons_publish()
+        for key, value in fields.items():
+            if value == "":
+                state.pop(key, None)
+            else:
+                state[key] = value
+        if state:
+            self.data["lessons_publish"] = state
+        else:
+            self.data.pop("lessons_publish", None)
+        self.save()
+
     def retire(self, keys: set[str]) -> None:
         dead = [k for k in keys if k in self.data]
         for key in dead:

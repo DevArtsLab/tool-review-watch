@@ -12,6 +12,7 @@ from pathlib import Path
 from devin_acp import AcpBridge, AcpError
 
 from . import fenced_json_blocks, gh
+from .lessons import DEFAULT_BRANCH, LESSONS_DIR, LessonsPublisher, branch_adds_nothing
 from .state import State
 
 log = logging.getLogger("review-watch")
@@ -85,7 +86,7 @@ def _single_line(text: str, limit: int = 200) -> str:
 
 def _lessons_tree_dirty(cwd: Path) -> bool:
     r = subprocess.run(
-        ["git", "-C", str(cwd), "status", "--porcelain", "--", "lessons/"],
+        ["git", "-C", str(cwd), "status", "--porcelain", "--", LESSONS_DIR],
         capture_output=True,
         text=True,
     )
@@ -104,8 +105,9 @@ def _harvest_instruction(repo: str, number: int, title: str, url: str) -> str:
         "Read the PR's review threads, inline comments, and bot findings via gh; "
         "extract only findings that generalize beyond that one bug; write each "
         f"as a positive checkable rule tagged ({repo.split('/', 1)[1]}#{number}); "
-        "append each to the matching lessons/*.md domain file in this repo. "
-        "Work on a feature branch; do not commit, push, or open a pull request. "
+        f"append each to the matching {LESSONS_DIR}/*.md domain file in this checkout. "
+        "Write only inside that lessons directory; do not create or switch branches, "
+        "commit, push, or open a pull request. "
         "End your reply with exactly one fenced json block, no text after it:\n"
         "```json\n"
         '{\n  "lessons_written": <count>,\n  "notes": "one line"\n}\n'
@@ -262,7 +264,7 @@ def sync_clone(cwd: Path) -> dict:
     clean. Feature branches receive an in-memory merge via merge-tree and
     commit-tree plumbing; conflicted or checked-out branches are left untouched.
     """
-    stats = {"ff": False, "merged": [], "conflict": [], "skipped": []}
+    stats = {"ff": False, "merged": [], "conflict": [], "skipped": [], "swept": []}
     if not (cwd / ".git").exists():
         return stats
     _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
@@ -312,7 +314,15 @@ def sync_clone(cwd: Path) -> dict:
         if not branch or branch == default or branch in checked_out:
             continue
         tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
-        if not tip or tip == remote_tip:
+        if not tip:
+            continue
+        if branch.startswith("devin/") and branch_adds_nothing(cwd, tip, remote_tip):
+            if _git_ok(cwd, "branch", "-D", branch):
+                stats["swept"].append(branch)
+            else:
+                stats["skipped"].append(branch)
+            continue
+        if tip == remote_tip:
             continue
         if _git_ok(cwd, "merge-base", "--is-ancestor", remote_tip, tip):
             continue
@@ -374,6 +384,8 @@ class Watcher:
         model: str | None = None,
         sync_local: bool = True,
         sync_every: int = 12,
+        publish_lessons: bool = True,
+        lessons_branch: str = DEFAULT_BRANCH,
     ):
         self.org = org
         self.repos_root = repos_root
@@ -387,8 +399,21 @@ class Watcher:
         self.model = model
         self.sync_local = sync_local
         self.sync_every = sync_every
+        self.publish_lessons = publish_lessons
+        self.lessons_branch = lessons_branch
         self._sync_tick = 0
         self._bridges: dict[str, AcpBridge] = {}
+        self.lessons_publisher = (
+            LessonsPublisher(
+                repos_root / lessons_repo,
+                state.path.parent,
+                state,
+                branch=lessons_branch,
+                model=model,
+            )
+            if harvest and publish_lessons and not dry_run
+            else None
+        )
 
     def _bridge(self, cwd: Path) -> AcpBridge:
         key = str(cwd)
@@ -476,13 +501,14 @@ class Watcher:
             stats = results.get(child)
             if not stats:
                 continue
-            if stats["ff"] or stats["merged"] or stats["conflict"]:
+            if stats["ff"] or stats["merged"] or stats["conflict"] or stats["swept"]:
                 log.info(
-                    "sync %s: ff=%s merged=%s conflict=%s",
+                    "sync %s: ff=%s merged=%s conflict=%s swept=%s",
                     child.name,
                     stats["ff"],
                     ",".join(stats["merged"]) or "-",
                     ",".join(stats["conflict"]) or "-",
+                    ",".join(stats["swept"]) or "-",
                 )
 
     def _harvest_merged(self) -> int:
@@ -495,6 +521,9 @@ class Watcher:
         dispatched = 0
         newest = since
         blocked = False
+        committed = False
+        if self.lessons_publisher:
+            self.lessons_publisher.publish_pending()
         merged = sorted(gh.merged_prs(self.org, since[:10]), key=lambda p: p.get("mergedAt") or "")
         for pr in merged:
             repo = pr["repository"]["nameWithOwner"]
@@ -529,11 +558,19 @@ class Watcher:
                 if not blocked:
                     newest = max(newest, merged_at)
                 continue
-            cwd = self.repos_root / self.lessons_repo
-            if not cwd.is_dir():
-                log.warning("lessons checkout %s missing, skipping %s", cwd, key)
-                blocked = True
-                continue
+            if self.lessons_publisher:
+                try:
+                    cwd = self.lessons_publisher.workspace()
+                except Exception as e:
+                    log.warning("lessons publisher unavailable for %s: %s", key, e)
+                    blocked = True
+                    continue
+            else:
+                cwd = self.repos_root / self.lessons_repo
+                if not cwd.is_dir():
+                    log.warning("lessons checkout %s missing, skipping %s", cwd, key)
+                    blocked = True
+                    continue
             instruction = _harvest_instruction(repo, pr["number"], pr["title"], pr["url"])
             log.info("dispatching harvest %s", key)
             try:
@@ -556,10 +593,21 @@ class Watcher:
                 )
                 blocked = True
                 continue
+            if written > 0 and self.lessons_publisher:
+                try:
+                    if not self.lessons_publisher.commit_harvest(repo, pr["number"]):
+                        raise RuntimeError("lessons changes did not produce a commit")
+                except Exception as e:
+                    log.error("%s lessons commit failed: %s; not marking", key, e)
+                    blocked = True
+                    continue
+                committed = True
             self.state.mark(key, pr["number"])
             if not blocked:
                 newest = max(newest, merged_at)
             dispatched += 1
+        if committed and self.lessons_publisher:
+            self.lessons_publisher.publish_pending(force=True)
         if not self.dry_run and newest > since:
             self.state.set_harvest_since(newest)
         return dispatched

@@ -4,8 +4,10 @@ Local watcher that closes the loop on PR review comments. It polls every
 open PR in the org; when unresolved review threads it has not handled exist,
 it hands the fix to a local `devin acp` session rooted
 at that repo's checkout. Local Devin checks out the PR's head branch, fixes,
-and pushes back to the same branch; reviewers then re-review. All code
-changes stay local.
+and pushes back to the same branch; reviewers then re-review. Merged-PR review
+lessons are written in a dedicated `agent-skills` clone, committed on one rolling
+branch, reviewed with `review-fix`, pushed, and left to the repository's PR
+automation.
 
 ## Layout
 
@@ -46,10 +48,29 @@ Settings resolve in order: process environment, repo `.env.local`, then the work
 | `REVIEW_WATCH_MODEL`           | unset                  | Model passed to each watcher Devin bridge session                                                           |
 | `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
 | `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
+| `REVIEW_WATCH_HARVEST`         | `1`                    | Harvest generalizable review lessons from merged PRs                                                        |
+| `REVIEW_WATCH_LESSONS_REPO`    | `agent-skills`         | Repository whose lessons tree receives harvest output                                                       |
+| `REVIEW_WATCH_PUBLISH_LESSONS` | `1`                    | Commit, review, and push harvested lessons on the rolling branch                                            |
+| `REVIEW_WATCH_LESSONS_BRANCH`  | `devin/review-lessons` | Rolling lessons publication branch                                                                          |
 
 A repo without a local checkout is cloned into the root automatically
 (disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped
 in `data/state.json`; each bridge's Devin session id is cached there too.
+
+## Lessons publication
+
+Harvest agents write only under `skills/devartslab-review-lessons/lessons/` in
+`data/agent-skills-lessons`, a machine-managed clone separate from the user's
+checkout. The publisher serializes those writes on `devin/review-lessons`,
+validates their path scope, commits each harvest batch, runs `review-fix`,
+and pushes only an attested head. Failed publication retries after fifteen
+minutes; existing PR automation creates, approves, merges, and sweeps the PR.
+When a squash merge removes the remote rolling branch, the publisher recreates
+its local branch from current main only after verifying the old branch adds no
+effective content.
+
+Local sync also sweeps `devin/` branches whose merge into current main cannot
+change main's tree. Branches with unique effective content are kept and synced.
 
 ## Review-fix push gate
 

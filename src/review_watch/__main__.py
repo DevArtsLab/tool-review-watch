@@ -160,6 +160,8 @@ def main() -> int:
         model=model,
         sync_local=os.getenv("REVIEW_WATCH_SYNC_LOCAL", "1") != "0",
         sync_every=sync_every,
+        publish_lessons=os.getenv("REVIEW_WATCH_PUBLISH_LESSONS", "1") != "0",
+        lessons_branch=os.getenv("REVIEW_WATCH_LESSONS_BRANCH", "devin/review-lessons"),
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s
