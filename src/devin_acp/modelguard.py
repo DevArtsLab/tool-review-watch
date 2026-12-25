@@ -2,11 +2,27 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".config/devin/config.json"
+_MODELS_TTL_SECONDS = 300
+_models_cache: dict[str, tuple[float, dict]] = {}
+
+_SECRET_RE = re.compile(
+    r"(?i)(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|PRIVATE_KEY|"
+    r"CREDENTIALS?|ACCESS_KEY|SESSION_KEY)(_|$)"
+)
+
+
+def scrubbed_env() -> dict:
+    keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
+    return {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+
+
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SPEED_VARIANTS = ("lightning", "priority", "fast")
 
@@ -92,13 +108,18 @@ def _model_rows(payload: dict) -> list[dict]:
 
 
 def _models_payload(devin_bin: str | None = None) -> dict:
+    binary = devin_bin or _devin_bin()
+    cached = _models_cache.get(binary)
+    if cached and time.monotonic() - cached[0] < _MODELS_TTL_SECONDS:
+        return cached[1]
     try:
         out = subprocess.run(
-            [devin_bin or _devin_bin(), "models", "list", "--format", "json"],
+            [binary, "models", "list", "--format", "json"],
             capture_output=True,
             text=True,
             check=True,
             timeout=60,
+            env=scrubbed_env(),
         ).stdout
         payload = json.loads(out)
     except (
@@ -110,6 +131,7 @@ def _models_payload(devin_bin: str | None = None) -> dict:
         raise ModelPolicyError(f"could not inspect Devin models: {e}") from e
     if not isinstance(payload, dict):
         raise ModelPolicyError("could not inspect Devin models: invalid response")
+    _models_cache[binary] = (time.monotonic(), payload)
     return payload
 
 

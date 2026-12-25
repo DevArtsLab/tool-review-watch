@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from review_watch.lessons import LESSONS_DIR, LessonsPublisher, PublishError
+from review_watch.lessons import LESSONS_DIR, LessonsPublisher
 from review_watch.state import State
 
 
@@ -101,8 +101,25 @@ def test_commit_harvest_accepts_only_lessons_paths(tmp_path, lessons_remote):
     assert out(clone, "log", "-1", "--format=%s") == "docs: harvest review lessons (o/r#9)"
 
     (clone / "outside.txt").write_text("x")
-    with pytest.raises(PublishError, match="outside the lessons directory"):
-        publisher.commit_harvest("o/r", 10)
+    assert not publisher.commit_harvest("o/r", 10)
+    assert not (clone / "outside.txt").exists()
+
+
+def test_commit_harvest_discards_strays_and_commits_lessons(tmp_path, lessons_remote):
+    _, _, source = lessons_remote
+    publisher = make_publisher(tmp_path, source)
+    clone = publisher.workspace()
+    lesson = clone / LESSONS_DIR / "shell-git.md"
+    lesson.write_text("# Shell\n\n- rule. (o/r#9)\n")
+    (clone / "outside.txt").write_text("x")
+    (clone / "skills").mkdir(exist_ok=True)
+    (clone / "skills" / "stray.md").write_text("stray\n")
+    assert publisher.commit_harvest("o/r", 9)
+    assert not (clone / "outside.txt").exists()
+    assert not (clone / "skills" / "stray.md").exists()
+    assert out(clone, "diff", "--name-only", "HEAD~1", "HEAD") == (
+        f"{LESSONS_DIR}/shell-git.md"
+    )
 
 
 def test_publish_commits_gates_and_pushes(tmp_path, lessons_remote):
@@ -136,6 +153,17 @@ def test_publish_failure_backs_off(tmp_path, lessons_remote):
     assert not publisher.publish_pending()
     assert len(calls) == 1
     assert publisher.state.lessons_publish()["last_error"]
+
+
+def test_publish_pending_noop_leaves_state_untouched(tmp_path, lessons_remote):
+    _, _, source = lessons_remote
+    publisher = make_publisher(tmp_path, source)
+    publisher.workspace()
+    state_file = tmp_path / "data" / "state.json"
+    before = state_file.read_bytes() if state_file.exists() else b""
+    assert not publisher.publish_pending(force=True)
+    after = state_file.read_bytes() if state_file.exists() else b""
+    assert before == after
 
 
 def test_merged_squash_branch_is_recreated_from_main(tmp_path, lessons_remote):

@@ -324,6 +324,65 @@ def test_dispatch_does_not_mark_without_published_head(tmp_path, monkeypatch):
     assert not w.state.handled("o/b#1@auto", 7)
 
 
+def test_failed_dispatch_backs_off_redispatch(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: "not pushed")
+
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
+
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: None)
+    w.state.data["backoff"]["o/b#1@auto"]["next_attempt"] = "2000-01-01T00:00:00Z"
+    assert w.poll_once() == 1
+    assert len(_Bridge.prompts) == 2
+    assert "o/b#1@auto" not in w.state.data.get("backoff", {})
+
+
+def test_retired_key_drops_backoff(tmp_path, monkeypatch):
+    seed = _state(tmp_path)
+    seed.mark("o/b#1@auto", 7)
+    seed.backoff_dispatch("o/b#1@auto")
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "MERGED")
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs=[], org="o")
+    w.state = seed
+    w.poll_once()
+    assert "o/b#1@auto" not in w.state.data.get("backoff", {})
+
+
+def test_prunes_worktree_and_bridge_for_closed_pr(tmp_path, monkeypatch):
+    source, _ = _pr_repo(tmp_path)
+    data_dir = tmp_path / "data"
+    wt, _ = _prepare_pr_worktree(source, data_dir, "o/repo", 7, "feat/x")
+    state = State(data_dir / "state.json")
+    monkeypatch.setattr(gh, "open_prs", lambda o: [])
+    monkeypatch.setattr(gh, "pr_state", lambda repo, n: "MERGED")
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    w = watcher.Watcher("o", tmp_path, state)
+    w._bridges[str(wt)] = _Bridge(str(wt))
+    w.state.set_session_id(str(wt), "s1")
+    w.poll_once()
+    assert not wt.exists()
+    assert str(wt) not in w._bridges
+    assert w.state.session_id(str(wt)) is None
+
+
+def test_keeps_worktree_for_open_pr(tmp_path, monkeypatch):
+    source, _ = _pr_repo(tmp_path)
+    data_dir = tmp_path / "data"
+    wt, _ = _prepare_pr_worktree(source, data_dir, "o/repo", 7, "feat/x")
+    state = State(data_dir / "state.json")
+    monkeypatch.setattr(gh, "open_prs", lambda o: [_open_pr("o/repo", 7)])
+    monkeypatch.setattr(gh, "pr_review_state", lambda repo, n: {"reviewThreads": {"nodes": []}})
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    w = watcher.Watcher("o", tmp_path, state)
+    w.poll_once()
+    assert wt.exists()
+
+
 def test_readonly_marks_do_not_block_auto(tmp_path, monkeypatch):
     _Bridge.prompts = []
     state = _state(tmp_path)

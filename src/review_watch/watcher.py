@@ -1,5 +1,6 @@
 """Poll loop: find unhandled reviews on open PRs, dispatch to local Devin."""
 
+import contextlib
 import json
 import logging
 import os
@@ -100,6 +101,17 @@ def _worktree_slug(repo: str) -> str:
 def _git_path(repo: Path, value: str) -> Path:
     path = Path(value)
     return path if path.is_absolute() else (repo / path).resolve()
+
+
+def _worktree_source(worktree: Path) -> Path | None:
+    """Checkout that owns a linked worktree, via its shared git dir."""
+    common = _git(worktree, "rev-parse", "--git-common-dir").strip()
+    if not common:
+        return None
+    path = Path(common)
+    if not path.is_absolute():
+        path = (worktree / path).resolve()
+    return path.parent if path.name == ".git" else None
 
 
 def _fetch_pr_branch(repo: Path, branch: str) -> bool:
@@ -543,6 +555,7 @@ class Watcher:
                 state,
                 branch=lessons_branch,
                 model=model,
+                repo_slug=f"{self.org}/{self.lessons_repo}",
             )
             if harvest and publish_lessons and not dry_run
             else None
@@ -588,6 +601,9 @@ class Watcher:
             if self.dry_run:
                 log.info("dry-run %s (%d comments)", key, len(comments))
                 continue
+            if not self.state.dispatch_ready(dedupe_key):
+                log.info("backing off %s after dispatch failures", key)
+                continue
             source = _clone_path(repo, self.repos_root, self.auto_clone)
             if not source:
                 log.warning("no local checkout for %s, skipping %s", repo, key)
@@ -604,13 +620,16 @@ class Watcher:
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
+                self.state.backoff_dispatch(dedupe_key)
                 continue
             problem = _published_head(cwd, branch, remote_head)
             if problem:
                 log.error("%s dispatch not marked: %s", key, problem)
+                self.state.backoff_dispatch(dedupe_key)
                 continue
             for c in comments:
                 self.state.mark(dedupe_key, c["databaseId"])
+            self.state.clear_backoff(dedupe_key)
             dispatched += 1
         if self.harvest:
             dispatched += self._harvest_merged()
@@ -620,7 +639,48 @@ class Watcher:
                 self._sync_tick = 0
                 self._sync_clones()
         self.state.retire(self._retired(active))
+        self._prune_worktrees(active)
         return dispatched
+
+    def _drop_bridge(self, cwd: str) -> None:
+        bridge = self._bridges.pop(cwd, None)
+        if bridge:
+            bridge.close()
+        self.state.drop_session_id(cwd)
+
+    def _prune_worktrees(self, active: set[str]) -> None:
+        for cwd in [k for k in self._bridges if not Path(k).exists()]:
+            self._drop_bridge(cwd)
+        root = self.data_dir / "worktrees"
+        if not root.is_dir():
+            return
+        for wt in sorted(root.glob("*/pr-*")):
+            if not wt.is_dir():
+                continue
+            number = wt.name.removeprefix("pr-")
+            if not number.isdigit():
+                continue
+            source = _worktree_source(wt)
+            name = source.name if source else wt.parent.name
+            key = f"{self.org}/{name}#{number}"
+            if key in active:
+                continue
+            try:
+                if gh.pr_state(f"{self.org}/{name}", int(number)) == "OPEN":
+                    continue
+            except Exception as e:
+                log.warning("prune state check failed for %s: %s", wt, e)
+                continue
+            if source is None:
+                log.warning("cannot resolve owning clone for %s; leaving on disk", wt)
+                continue
+            if not _git_ok(source, "worktree", "remove", "--force", str(wt), timeout=60):
+                log.warning("worktree remove failed for %s", wt)
+                continue
+            log.info("pruned worktree %s", wt)
+            with contextlib.suppress(OSError):
+                wt.parent.rmdir()
+            self._drop_bridge(str(wt))
 
     def _sync_clones(self) -> None:
         if not self.repos_root.is_dir():

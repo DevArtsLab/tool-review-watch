@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+import devin_acp.modelguard as modelguard
 from devin_acp import AcpBridge, AcpError
 from devin_acp.modelguard import ModelPolicyError, resolve_free_model
 
@@ -11,6 +12,7 @@ from devin_acp.modelguard import ModelPolicyError, resolve_free_model
 def _isolated_model_sources(monkeypatch, tmp_path):
     monkeypatch.delenv("DEVIN_MODEL", raising=False)
     monkeypatch.chdir(tmp_path)
+    modelguard._models_cache.clear()
 
 
 PAYLOAD = {
@@ -96,6 +98,34 @@ def test_missing_config_selects_best_free_default(tmp_path, monkeypatch):
     monkeypatch.setattr("devin_acp.modelguard.subprocess.run", _models_run())
 
     assert resolve_free_model(config_path=tmp_path / "missing.json") == "free-high"
+
+
+def test_models_list_runs_with_scrubbed_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "sekrit")
+    seen = {}
+
+    def run(*args, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(args[0], 0, stdout=json.dumps(PAYLOAD), stderr="")
+
+    monkeypatch.setattr("devin_acp.modelguard.subprocess.run", run)
+
+    assert resolve_free_model("free-low", config_path=tmp_path / "c.json") == "free-low"
+    assert "MY_API_KEY" not in seen["env"]
+
+
+def test_models_list_cached_across_resolves(tmp_path, monkeypatch):
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args[0], 0, stdout=json.dumps(PAYLOAD), stderr="")
+
+    monkeypatch.setattr("devin_acp.modelguard.subprocess.run", run)
+
+    assert resolve_free_model("free-low", config_path=tmp_path / "c.json") == "free-low"
+    assert resolve_free_model("free-high", config_path=tmp_path / "c.json") == "free-high"
+    assert len(calls) == 1
 
 
 def test_bridge_resolves_model_before_spawn(tmp_path, monkeypatch):

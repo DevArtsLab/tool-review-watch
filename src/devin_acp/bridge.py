@@ -10,31 +10,22 @@ matches, and the request is cancelled only when no option applies.
 import contextlib
 import itertools
 import json
-import os
 import queue
-import re
 import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from .modelguard import ModelPolicyError, resolve_free_model
+from .modelguard import ModelPolicyError, resolve_free_model, scrubbed_env
 
 
 class AcpError(Exception):
     pass
 
 
-_SECRET_RE = re.compile(
-    r"(?i)(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|PRIVATE_KEY|"
-    r"CREDENTIALS?|ACCESS_KEY|SESSION_KEY)(_|$)"
-)
-
-
 def _child_env() -> dict:
-    keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
-    env = {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+    env = scrubbed_env()
     env["DEVIN_ACP_BRIDGE"] = "1"
     return env
 

@@ -88,6 +88,7 @@ class LessonsPublisher:
         model: str | None = None,
         retry_seconds: int = RETRY_SECONDS,
         gate=run_gate,
+        repo_slug: str | None = None,
     ):
         self.source_repo = source_repo
         self.data_dir = data_dir
@@ -97,6 +98,7 @@ class LessonsPublisher:
         self.model = model
         self.retry_seconds = retry_seconds
         self.gate = gate
+        self.repo_slug = repo_slug
 
     def workspace(self) -> Path:
         self.prepare()
@@ -107,15 +109,24 @@ class LessonsPublisher:
             if not (self.clone / ".git").exists():
                 raise PublishError(f"lessons clone path exists but is not a git repo: {self.clone}")
             return
-        url = _out(self.source_repo, "remote", "get-url", "origin")
-        if not url:
-            raise PublishError(f"{self.source_repo} has no origin remote")
+        source_ok = (self.source_repo / ".git").exists()
+        url = ""
+        if source_ok:
+            url = _run(
+                self.source_repo, "remote", "get-url", "origin", check=False
+            ).stdout.strip()
         self.clone.parent.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(
-            ["git", "clone", url, str(self.clone)], capture_output=True, text=True, timeout=120
-        )
+        if url:
+            cmd = ["git", "clone", url, str(self.clone)]
+        elif self.repo_slug:
+            cmd = ["gh", "repo", "clone", self.repo_slug, str(self.clone)]
+        else:
+            raise PublishError(f"{self.source_repo} has no origin remote")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
             raise PublishError(f"lessons clone failed: {r.stderr.strip()}")
+        if not source_ok:
+            return
         for key in ("user.name", "user.email"):
             value = _run(self.source_repo, "config", key, check=False).stdout.strip()
             if value:
@@ -172,16 +183,15 @@ class LessonsPublisher:
         return sorted(paths)
 
     def _validate_paths(self, paths: list[str]) -> None:
-        prefix = f"{LESSONS_DIR}/"
-        bad = [
-            p
-            for p in paths
-            if p.startswith("/") or ".." in Path(p).parts or not p.startswith(prefix)
-        ]
+        bad = [p for p in paths if p.startswith("/") or ".." in Path(p).parts]
         if bad:
-            raise PublishError(
-                "harvest wrote outside the lessons directory: " + ", ".join(sorted(bad)[:10])
-            )
+            raise PublishError("harvest produced unsafe paths: " + ", ".join(sorted(bad)[:10]))
+
+    def _discard_paths(self, paths: list[str]) -> None:
+        if not paths:
+            return
+        _run(self.clone, "restore", "--staged", "--worktree", "--", *paths, check=False)
+        _run(self.clone, "clean", "-fd", "--", *paths, check=False)
 
     def prepare(self) -> None:
         self.ensure_clone()
@@ -223,14 +233,37 @@ class LessonsPublisher:
             _run(self.clone, "merge", "--ff-only", f"refs/remotes/origin/{self.branch}")
 
     def commit_changes(self, subject: str) -> bool:
+        prefix = f"{LESSONS_DIR}/"
         paths = self.changed_paths()
         if not paths:
             return False
         self._validate_paths(paths)
-        _run(self.clone, "add", "--", *paths)
-        if _run(self.clone, "diff", "--cached", "--quiet", check=False).returncode == 0:
+        stray = [p for p in paths if not p.startswith(prefix)]
+        if stray:
+            log.warning(
+                "discarding out-of-scope harvest writes: %s",
+                ", ".join(sorted(stray)[:10]),
+            )
+            self._discard_paths(stray)
+        paths = [p for p in self.changed_paths() if p.startswith(prefix)]
+        if not paths:
             return False
-        _run(self.clone, "commit", "-m", subject)
+        _run(self.clone, "add", "--", *paths)
+        if (
+            _run(
+                self.clone,
+                "diff",
+                "--cached",
+                "--quiet",
+                "HEAD",
+                "--",
+                *paths,
+                check=False,
+            ).returncode
+            == 0
+        ):
+            return False
+        _run(self.clone, "commit", "-m", subject, "--", *paths)
         return True
 
     def commit_harvest(self, repo: str, number: int) -> bool:
@@ -264,10 +297,12 @@ class LessonsPublisher:
             and att.get("base") == default_tip
         )
 
-    def _publish_pending(self) -> bool:
+    def _publish_pending(self) -> bool | None:
+        if not self._pending():
+            return None
         self.prepare()
         if not self._pending():
-            return False
+            return None
         if self.changed_paths():
             self.commit_changes("docs: harvest review lessons")
         local = self._local_branch()
@@ -306,7 +341,15 @@ class LessonsPublisher:
             )
             log.warning("lessons publication failed: %s", e)
             return False
-        self.state.set_lessons_publish(
-            next_attempt="", last_error="", last_attempt=_stamp(now), last_success=_stamp(now)
-        )
+        if published is None:
+            self.state.set_lessons_publish(next_attempt="", last_error="")
+            return False
+        fields = {
+            "next_attempt": "",
+            "last_error": "",
+            "last_attempt": _stamp(now),
+        }
+        if published:
+            fields["last_success"] = _stamp(now)
+        self.state.set_lessons_publish(**fields)
         return published
