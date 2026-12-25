@@ -35,6 +35,7 @@ def _config_paths() -> list[Path]:
     if ws := _workspace_root():
         store = ws / "config" / "projects" / SLUG / "config"
         paths.append(store / "review-watch.env")
+        paths.append(ws / "config" / "_shared" / "env" / "models.env")
     return paths
 
 
@@ -146,7 +147,7 @@ def main() -> int:
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
     refresh_hook_artifact(repos_root)
-    model = os.getenv("REVIEW_WATCH_MODEL")
+    model = os.getenv("REVIEW_WATCH_MODEL") or os.getenv("DEVIN_MODEL")
     watcher = Watcher(
         org,
         repos_root,
@@ -160,6 +161,8 @@ def main() -> int:
         model=model,
         sync_local=os.getenv("REVIEW_WATCH_SYNC_LOCAL", "1") != "0",
         sync_every=sync_every,
+        publish_lessons=os.getenv("REVIEW_WATCH_PUBLISH_LESSONS", "1") != "0",
+        lessons_branch=os.getenv("REVIEW_WATCH_LESSONS_BRANCH", "devin/review-lessons"),
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s

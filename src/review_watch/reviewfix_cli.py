@@ -25,8 +25,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="inspect and report only")
     parser.add_argument(
         "--model",
-        default=os.getenv("REVIEW_FIX_MODEL"),
-        help="model for review and fix sessions (env: REVIEW_FIX_MODEL)",
+        default=os.getenv("REVIEW_FIX_MODEL") or os.getenv("DEVIN_MODEL"),
+        help="model for review and fix sessions (env: REVIEW_FIX_MODEL or DEVIN_MODEL)",
     )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()

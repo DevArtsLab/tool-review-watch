@@ -10,29 +10,22 @@ matches, and the request is cancelled only when no option applies.
 import contextlib
 import itertools
 import json
-import os
 import queue
-import re
 import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 
+from .modelguard import ModelPolicyError, resolve_free_model, scrubbed_env
+
 
 class AcpError(Exception):
     pass
 
 
-_SECRET_RE = re.compile(
-    r"(?i)(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE|PRIVATE_KEY|"
-    r"CREDENTIALS?|ACCESS_KEY|SESSION_KEY)(_|$)"
-)
-
-
 def _child_env() -> dict:
-    keep = set(os.environ.get("DEVIN_ACP_ENV_ALLOW", "").split(",")) - {""}
-    env = {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k) or k in keep}
+    env = scrubbed_env()
     env["DEVIN_ACP_BRIDGE"] = "1"
     return env
 
@@ -58,12 +51,15 @@ class AcpBridge:
             raise ValueError(f"unknown permission_mode: {permission_mode!r}")
         if agent_type not in self.AGENT_TYPES:
             raise ValueError(f"unknown agent_type: {agent_type!r}")
+        try:
+            model = resolve_free_model(model, start=Path(cwd))
+        except ModelPolicyError as e:
+            raise AcpError(str(e)) from e
         self.cwd = cwd
-        argv = [_devin_bin(), "acp"]
+        self.model = model
+        argv = [_devin_bin(), "acp", "--model", model]
         if agent_type:
             argv += ["--agent-type", agent_type]
-        if model:
-            argv += ["--model", model]
         self.proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,

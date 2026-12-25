@@ -2,17 +2,20 @@
 
 Local watcher that closes the loop on PR review comments. It polls every
 open PR in the org; when unresolved review threads it has not handled exist,
-it hands the fix to a local `devin acp` session rooted
-at that repo's checkout. Local Devin checks out the PR's head branch, fixes,
-and pushes back to the same branch; reviewers then re-review. All code
-changes stay local.
+it creates or reuses a machine-managed detached worktree under `data/worktrees/`
+and hands the fix to a local `devin acp` session rooted there. Local Devin fixes,
+commits, and pushes the worktree HEAD to the PR branch; the watcher marks the
+comments handled only after verifying the published remote tip. Merged-PR review
+lessons are written in a dedicated `agent-skills` clone, committed on one rolling
+branch, reviewed with `review-fix`, pushed, and left to the repository's PR
+automation.
 
 ## Layout
 
 - `src/devin_acp/` — minimal ACP client library for a local `devin acp`
   subprocess (one bridge per repo cwd, permission requests auto-allowed)
 - `src/review_watch/` — poller, GitHub GraphQL reads via `gh`, dedupe state
-- `data/` — runtime state and logs (gitignored)
+- `data/` — runtime state, cached sessions, and machine worktrees (gitignored)
 
 ## Requirements
 
@@ -27,11 +30,18 @@ uv sync
 uv run python -m review_watch
 ```
 
-Or run as a launchd agent: add a `launchd/review-watch.plist` template under the workspace scripts repo and run its bootstrap, which renders `~/Library/LaunchAgents/com.<lab>.review-watch.plist`.
+Or run as a launchd agent on macOS: install a user LaunchAgent plist that runs
+`uv run python -m review_watch` with this checkout as the working directory.
 
 ## Configuration
 
-Settings resolve in order: process environment, repo `.env.local`, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/<lab>.json` or `registry/identity/<lab>.json`), the repos root to the workspace root, and everything else to the defaults below.
+Settings resolve in order: process environment, repo `.env.local`, then
+optional `KEY=VALUE` env files discovered by walking up from the checkout to a
+`.workspace.json` marker: a per-repo `review-watch.env` and a shared
+`models.env`. `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit
+path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity
+manifest when one exists, the repos root to the workspace root, and everything
+else to the defaults below.
 
 | Env var                        | Default                | Purpose                                                                                                     |
 | ------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -43,13 +53,33 @@ Settings resolve in order: process environment, repo `.env.local`, then the work
 | `REVIEW_WATCH_TRUSTED_AUTHORS` | `devin-ai-integration` | Comma-separated logins allowed to trigger dispatches, in addition to org members, owners, and collaborators |
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto`                 | Bridge permission answering: `auto` allows, `readonly` rejects                                              |
 | `REVIEW_WATCH_LEGACY_MODE`     | unset                  | Mode to attribute pre-mode dedupe records to; unset keeps them unused                                       |
-| `REVIEW_WATCH_MODEL`           | unset                  | Model passed to each watcher Devin bridge session                                                           |
+| `REVIEW_WATCH_MODEL`           | `DEVIN_MODEL`          | Requested watcher model; every bridge fails closed unless the resolved alias is Free tier                   |
+| `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by the shared `models.env` store                                                    |
 | `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
 | `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
+| `REVIEW_WATCH_HARVEST`         | `1`                    | Harvest generalizable review lessons from merged PRs                                                        |
+| `REVIEW_WATCH_LESSONS_REPO`    | `agent-skills`         | Repository whose lessons tree receives harvest output                                                       |
+| `REVIEW_WATCH_PUBLISH_LESSONS` | `1`                    | Commit, review, and push harvested lessons on the rolling branch                                            |
+| `REVIEW_WATCH_LESSONS_BRANCH`  | `devin/review-lessons` | Rolling lessons publication branch                                                                          |
 
 A repo without a local checkout is cloned into the root automatically
 (disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped
 in `data/state.json`; each bridge's Devin session id is cached there too.
+
+## Lessons publication
+
+Harvest agents write only under `skills/devartslab-review-lessons/lessons/` in
+`data/agent-skills-lessons`, a machine-managed clone separate from the user's
+checkout. The publisher serializes those writes on `devin/review-lessons`,
+validates their path scope, commits each harvest batch, runs `review-fix`,
+and pushes only an attested head. Failed publication retries after fifteen
+minutes; existing PR automation creates, approves, merges, and sweeps the PR.
+When a squash merge removes the remote rolling branch, the publisher recreates
+its local branch from current main only after verifying the old branch adds no
+effective content.
+
+Local sync also sweeps `devin/` branches whose merge into current main cannot
+change main's tree. Branches with unique effective content are kept and synced.
 
 ## Review-fix push gate
 
@@ -65,14 +95,15 @@ uv run review-fix --dry-run       # inspect without starting sessions
 ```
 
 `--model` selects the model for the review and fix sessions (env:
-`REVIEW_FIX_MODEL`).
+`REVIEW_FIX_MODEL`, then shared `DEVIN_MODEL`). All selected models are
+validated against the account's free tier before a session starts.
 
 The attestation lives in `.git/review-fix/` (never committed), binds the exact
 commit and default-branch commit, and expires the moment either moves.
 
 Deployment is fleet-wide, never per repo: build the self-contained hook once
-and place it in the lab's shared hooks directory, which every clone already
-uses through `core.hooksPath`:
+and place it in a shared hooks directory that every clone uses through
+`core.hooksPath`:
 
 ```bash
 uv run python scripts/build_hook.py > /path/to/shared-githooks/pre-push && chmod +x /path/to/shared-githooks/pre-push

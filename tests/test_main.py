@@ -60,6 +60,43 @@ def test_explicit_config_replaces_file_discovery(tmp_path, monkeypatch):
     assert os.environ["REVIEW_WATCH_ORG"] == "explicit"
 
 
+def test_shared_devin_env_loads_model(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _workspace_store(workspace)
+    shared = workspace / "config" / "_shared" / "env"
+    shared.mkdir(parents=True)
+    (shared / "models.env").write_text("DEVIN_MODEL=shared-model\n")
+    repo = workspace / "tool-review-watch"
+    repo.mkdir()
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+    monkeypatch.delenv("DEVIN_MODEL", raising=False)
+
+    main._load_config()
+
+    assert os.environ["DEVIN_MODEL"] == "shared-model"
+    monkeypatch.delenv("DEVIN_MODEL", raising=False)
+
+
+def test_project_store_overrides_shared_devin_env(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    project = _workspace_store(workspace)
+    project.write_text("DEVIN_MODEL=project-model\n")
+    shared = workspace / "config" / "_shared" / "env"
+    shared.mkdir(parents=True)
+    (shared / "models.env").write_text("DEVIN_MODEL=shared-model\n")
+    repo = workspace / "tool-review-watch"
+    repo.mkdir()
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+    monkeypatch.delenv("DEVIN_MODEL", raising=False)
+
+    main._load_config()
+
+    assert os.environ["DEVIN_MODEL"] == "project-model"
+    monkeypatch.delenv("DEVIN_MODEL", raising=False)
+
+
 def test_identity_org_reads_manifest(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
