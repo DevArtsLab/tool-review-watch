@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -156,6 +157,19 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> str:
     return r.stdout if r.returncode == 0 else ""
 
 
+def _git_ok(repo: Path, *args: str, timeout: int = 30) -> bool:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
+
+
 def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     """Delete one local branch whose tip matches its merged PR head.
 
@@ -171,10 +185,178 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
     if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD").strip():
         return False
     tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
-    if not tip or tip != merged_head:
+    if not tip:
+        return False
+    if tip != merged_head and not _only_auto_sync_merges(cwd, tip, merged_head):
         return False
     _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
     return bool(_git(cwd, "branch", "-D", branch))
+
+
+def _auto_merge_tree(cwd: Path, ours: str, theirs: str) -> str:
+    """Tree oid of a mechanical three-way merge, or "" if not cleanly reproducible."""
+    if not _merge_tree_supported(cwd):
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(cwd), "merge-tree", "--write-tree", ours, theirs],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return ""
+    if r.returncode != 0 or not r.stdout.strip():
+        return ""
+    return r.stdout.splitlines()[0].strip()
+
+
+def _only_auto_sync_merges(cwd: Path, tip: str, merged_head: str) -> bool:
+    """True when commits on tip beyond merged_head and origin/HEAD are only
+    mechanical two-parent merges, so deleting the branch loses no unique work.
+
+    Identity is proven by recomputing each merge with merge-tree and comparing
+    trees; commit messages are forgeable and never consulted, and a merge
+    carrying hand-resolved content fails the tree comparison.
+    """
+    if not _git(cwd, "rev-parse", "--verify", merged_head).strip():
+        return False
+    remote_tip = _git(cwd, "rev-parse", "--verify", "refs/remotes/origin/HEAD").strip()
+    exclude = [merged_head] + ([remote_tip] if remote_tip else [])
+    extra = _git(cwd, "rev-list", tip, "--not", *exclude).split()
+    for sha in extra:
+        parents = _git(cwd, "rev-list", "--parents", "-n", "1", sha).split()
+        if len(parents) != 3:
+            return False
+        tree = _auto_merge_tree(cwd, parents[1], parents[2])
+        if not tree or tree != _git(cwd, "rev-parse", f"{sha}^{{tree}}").strip():
+            return False
+    return True
+
+
+def _worktree_branches(cwd: Path) -> dict[str, Path]:
+    """Map each checked-out branch to the worktree path that has it."""
+    out = _git(cwd, "worktree", "list", "--porcelain")
+    branches: dict[str, Path] = {}
+    current: Path | None = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line.split(" ", 1)[1])
+        elif line.startswith("branch refs/heads/") and current is not None:
+            branches[line.split("refs/heads/", 1)[1]] = current
+    return branches
+
+
+def _merge_tree_supported(cwd: Path) -> bool:
+    """merge-tree --write-tree requires git >= 2.38."""
+    m = re.search(r"(\d+)\.(\d+)", _git(cwd, "version"))
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 38)
+
+
+def sync_clone(cwd: Path) -> dict:
+    """Fast-forward the local default branch and merge it into idle feature branches.
+
+    Worktree-safe: never checks anything out. The default ref advances only on a
+    verified fast-forward; a checked-out default is pulled only when the tree is
+    clean. Feature branches receive an in-memory merge via merge-tree and
+    commit-tree plumbing; conflicted or checked-out branches are left untouched.
+    """
+    stats = {"ff": False, "merged": [], "conflict": [], "skipped": []}
+    if not (cwd / ".git").exists():
+        return stats
+    _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
+    head = _git(cwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").strip()
+    default = head.split("/", 1)[1] if head.startswith("origin/") else ""
+    if not default:
+        for cand in _DEFAULT_BRANCHES:
+            if _git(cwd, "rev-parse", "--verify", f"refs/remotes/origin/{cand}"):
+                default = cand
+                break
+    if not default:
+        return stats
+    remote = f"origin/{default}"
+    remote_tip = _git(cwd, "rev-parse", "--verify", remote).strip()
+    if not remote_tip:
+        return stats
+    checked_out = _worktree_branches(cwd)
+
+    local_tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{default}").strip()
+    ffable = _git_ok(cwd, "merge-base", "--is-ancestor", local_tip, remote_tip)
+    if local_tip and local_tip != remote_tip and ffable:
+        if default in checked_out:
+            wt = checked_out[default]
+            head_ref = _git(wt, "symbolic-ref", "--quiet", "--short", "HEAD").strip()
+            clean = head_ref == default and not _git(wt, "status", "--porcelain")
+            if clean and _git_ok(wt, "merge", "--ff-only", remote, timeout=60):
+                landed = (
+                    _git(wt, "symbolic-ref", "--quiet", "--short", "HEAD").strip()
+                    == default
+                    and _git(wt, "rev-parse", "--verify", "HEAD").strip() == remote_tip
+                )
+                stats["ff"] = landed
+                if not landed:
+                    log.warning(
+                        "ff merge in %s did not land on %s; HEAD moved concurrently",
+                        wt,
+                        default,
+                    )
+        elif _git_ok(cwd, "update-ref", f"refs/heads/{default}", remote_tip, local_tip):
+            stats["ff"] = True
+
+    if not _merge_tree_supported(cwd):
+        log.debug("git < 2.38 for %s; skipping feature merges", cwd)
+        return stats
+    for ref in _git(cwd, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines():
+        branch = ref.strip()
+        if not branch or branch == default or branch in checked_out:
+            continue
+        tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+        if not tip or tip == remote_tip:
+            continue
+        if _git_ok(cwd, "merge-base", "--is-ancestor", remote_tip, tip):
+            continue
+        try:
+            mt = subprocess.run(
+                ["git", "-C", str(cwd), "merge-tree", "--write-tree", tip, remote_tip],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+        except subprocess.TimeoutExpired:
+            log.warning("merge-tree timed out for %s in %s", branch, cwd)
+            stats["skipped"].append(branch)
+            continue
+        if mt.returncode == 1:
+            stats["conflict"].append(branch)
+            continue
+        if mt.returncode != 0 or not mt.stdout.strip():
+            log.warning(
+                "merge-tree failed for %s in %s: %s",
+                branch,
+                cwd,
+                _single_line(mt.stderr or ""),
+            )
+            stats["skipped"].append(branch)
+            continue
+        tree = mt.stdout.splitlines()[0].strip()
+        commit = _git(
+            cwd,
+            "commit-tree",
+            tree,
+            "-p",
+            tip,
+            "-p",
+            remote_tip,
+            "-m",
+            f"merge {remote} into {branch} (review-watch auto-sync)",
+        ).strip()
+        if commit and _git_ok(cwd, "update-ref", f"refs/heads/{branch}", commit, tip):
+            stats["merged"].append(branch)
+        else:
+            stats["skipped"].append(branch)
+    return stats
 
 
 class Watcher:
@@ -190,6 +372,8 @@ class Watcher:
         lessons_repo: str = "agent-skills",
         harvest: bool = True,
         model: str | None = None,
+        sync_local: bool = True,
+        sync_every: int = 12,
     ):
         self.org = org
         self.repos_root = repos_root
@@ -201,6 +385,9 @@ class Watcher:
         self.lessons_repo = lessons_repo
         self.harvest = harvest
         self.model = model
+        self.sync_local = sync_local
+        self.sync_every = sync_every
+        self._sync_tick = 0
         self._bridges: dict[str, AcpBridge] = {}
 
     def _bridge(self, cwd: Path) -> AcpBridge:
@@ -258,8 +445,45 @@ class Watcher:
             dispatched += 1
         if self.harvest:
             dispatched += self._harvest_merged()
+        if self.sync_local:
+            self._sync_tick += 1
+            if self._sync_tick >= self.sync_every:
+                self._sync_tick = 0
+                self._sync_clones()
         self.state.retire(self._retired(active))
         return dispatched
+
+    def _sync_clones(self) -> None:
+        if not self.repos_root.is_dir():
+            return
+        clones = [
+            child
+            for child in sorted(self.repos_root.iterdir())
+            if child.is_dir() and (child / ".git").exists()
+        ]
+        if not clones:
+            return
+        results: dict[Path, dict] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(clones))) as pool:
+            futures = {pool.submit(sync_clone, c): c for c in clones}
+            for fut in as_completed(futures):
+                child = futures[fut]
+                try:
+                    results[child] = fut.result()
+                except Exception as e:
+                    log.warning("sync failed for %s: %s", child, e)
+        for child in clones:
+            stats = results.get(child)
+            if not stats:
+                continue
+            if stats["ff"] or stats["merged"] or stats["conflict"]:
+                log.info(
+                    "sync %s: ff=%s merged=%s conflict=%s",
+                    child.name,
+                    stats["ff"],
+                    ",".join(stats["merged"]) or "-",
+                    ",".join(stats["conflict"]) or "-",
+                )
 
     def _harvest_merged(self) -> int:
         since = self.state.harvest_since()

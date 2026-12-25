@@ -503,3 +503,214 @@ def test_sweep_never_deletes_current_branch(tmp_path):
         ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
     ).stdout.strip()
     assert not sweep_merged_branch(tmp_path, "feat", tip)
+
+
+def _init_remote_clone(tmp_path):
+    """Build bare remote + clone with one commit on main."""
+    import subprocess as sp
+
+    def git(*args, cwd):
+        sp.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+    remote = tmp_path / "remote.git"
+    sp.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    hooks_off = tmp_path / "no-hooks"
+    hooks_off.mkdir()
+    seed = tmp_path / "seed"
+    sp.run(["git", "init", str(seed)], check=True, capture_output=True)
+    git("config", "user.email", "t@t", cwd=seed)
+    git("config", "user.name", "t", cwd=seed)
+    git("config", "core.hooksPath", str(hooks_off), cwd=seed)
+    git("checkout", "-b", "main", cwd=seed)
+    (seed / "f").write_text("base")
+    git("add", ".", cwd=seed)
+    git("commit", "-m", "base", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    sp.run(
+        ["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"],
+        check=True,
+        capture_output=True,
+    )
+    clone = tmp_path / "clone"
+    sp.run(["git", "clone", str(remote), str(clone)], check=True, capture_output=True)
+    git("config", "user.email", "t@t", cwd=clone)
+    git("config", "user.name", "t", cwd=clone)
+    git("config", "core.hooksPath", str(hooks_off), cwd=clone)
+    return remote, seed, clone, git
+
+
+def test_sync_clone_ffs_default_without_checkout(tmp_path):
+    from review_watch.watcher import sync_clone
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    # advance remote main via seed, then drop clone's checkout to another branch
+    (seed / "f").write_text("v2")
+    git("commit", "-am", "v2", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    git("checkout", "-b", "feature", cwd=clone)
+    stats = sync_clone(clone)
+    assert stats["ff"] is True
+    out = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "main", "origin/main"],
+        capture_output=True, text=True,
+    ).stdout.split()
+    assert out[0] == out[1]
+
+
+def test_sync_clone_merges_default_into_idle_feature(tmp_path):
+    from review_watch.watcher import sync_clone
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "feature", cwd=clone)
+    (clone / "feat").write_text("feat")
+    git("add", ".", cwd=clone)
+    git("commit", "-m", "feat work", cwd=clone)
+    git("checkout", "main", cwd=clone)
+    # remote advances with a non-conflicting file
+    (seed / "other").write_text("other")
+    git("add", ".", cwd=seed)
+    git("commit", "-m", "other", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    stats = sync_clone(clone)
+    assert "feature" in stats["merged"]
+    import subprocess as spx
+    names = spx.run(
+        ["git", "-C", str(clone), "ls-tree", "--name-only", "feature"],
+        capture_output=True, text=True,
+    ).stdout.split()
+    assert "other" in names and "feat" in names
+
+
+def test_sync_clone_leaves_conflicting_branch_untouched(tmp_path):
+    from review_watch.watcher import sync_clone
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "feature", cwd=clone)
+    (clone / "f").write_text("feature edit")
+    git("commit", "-am", "feat edit", cwd=clone)
+    git("checkout", "main", cwd=clone)
+    (seed / "f").write_text("conflicting edit")
+    git("commit", "-am", "conflict", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    before = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "feature"], capture_output=True, text=True
+    ).stdout.strip()
+    stats = sync_clone(clone)
+    assert "feature" in stats["conflict"]
+    after = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "feature"], capture_output=True, text=True
+    ).stdout.strip()
+    assert before == after
+
+
+def test_sync_clone_skips_checked_out_feature(tmp_path):
+    from review_watch.watcher import sync_clone
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "feature", cwd=clone)
+    (clone / "feat").write_text("feat")
+    git("add", ".", cwd=clone)
+    git("commit", "-m", "feat work", cwd=clone)
+    # stay checked out on feature; remote advances
+    (seed / "other").write_text("other")
+    git("add", ".", cwd=seed)
+    git("commit", "-m", "other", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    before = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "feature"], capture_output=True, text=True
+    ).stdout.strip()
+    stats = sync_clone(clone)
+    assert "feature" not in stats["merged"]
+    after = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "feature"], capture_output=True, text=True
+    ).stdout.strip()
+    assert before == after
+
+
+def test_sync_clone_ffs_default_in_linked_worktree(tmp_path):
+    from review_watch.watcher import sync_clone
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "feature", cwd=clone)
+    wt = tmp_path / "wt"
+    git("worktree", "add", str(wt), "main", cwd=clone)
+    (seed / "f").write_text("v2")
+    git("commit", "-am", "v2", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    stats = sync_clone(clone)
+    assert stats["ff"] is True
+    import subprocess as spx
+
+    main_tip = spx.run(
+        ["git", "-C", str(wt), "rev-parse", "main"], capture_output=True, text=True
+    ).stdout.strip()
+    remote_tip = spx.run(
+        ["git", "-C", str(clone), "rev-parse", "origin/main"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert main_tip == remote_tip
+    head = spx.run(
+        ["git", "-C", str(clone), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == "feature"
+    assert (wt / "f").read_text() == "v2"
+
+
+def test_sweep_deletes_branch_rewritten_by_auto_sync(tmp_path):
+    from review_watch.watcher import sweep_merged_branch, sync_clone
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "feature", cwd=clone)
+    (clone / "feat").write_text("feat")
+    git("add", ".", cwd=clone)
+    git("commit", "-m", "feat work", cwd=clone)
+    merged_head = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "feature"], capture_output=True, text=True
+    ).stdout.strip()
+    git("checkout", "main", cwd=clone)
+    (seed / "other").write_text("other")
+    git("add", ".", cwd=seed)
+    git("commit", "-m", "other", cwd=seed)
+    git("push", str(remote), "main", cwd=seed)
+    stats = sync_clone(clone)
+    assert "feature" in stats["merged"]
+    assert sweep_merged_branch(clone, "feature", merged_head)
+    gone = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "--verify", "refs/heads/feature"],
+        capture_output=True,
+    )
+    assert gone.returncode != 0
+
+
+def test_sweep_keeps_doctored_auto_sync_merge(tmp_path):
+    from review_watch.watcher import sweep_merged_branch
+
+    git = _init_repo(tmp_path)
+    no_hooks = tmp_path / "no-hooks"
+    no_hooks.mkdir()
+    git("config", "core.hooksPath", str(no_hooks))
+    git("checkout", "-b", "feat")
+    (tmp_path / "f").write_text("2")
+    git("commit", "-am", "feat work")
+    merged_head = __import__("subprocess").run(
+        ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
+    ).stdout.strip()
+    git("checkout", "main")
+    (tmp_path / "g").write_text("g")
+    git("add", "g")
+    git("commit", "-m", "main work")
+    main_tip = __import__("subprocess").run(
+        ["git", "-C", str(tmp_path), "rev-parse", "main"], capture_output=True, text=True
+    ).stdout.strip()
+    git("update-ref", "refs/remotes/origin/main", main_tip)
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git("checkout", "feat")
+    git("merge", "--no-ff", "--no-commit", "main")
+    (tmp_path / "smuggled").write_text("x")
+    git("add", "smuggled")
+    git("commit", "-m", "merge origin/main into feat (review-watch auto-sync)")
+    git("checkout", "main")
+    assert not sweep_merged_branch(tmp_path, "feat", merged_head)
