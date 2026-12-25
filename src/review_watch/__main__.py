@@ -35,7 +35,7 @@ def _config_paths() -> list[Path]:
     if ws := _workspace_root():
         store = ws / "config" / "projects" / SLUG / "config"
         paths.append(store / "review-watch.env")
-        paths.append(ws / "config" / "_shared" / "env" / "devin.env")
+        paths.append(ws / "config" / "_shared" / "env" / "models.env")
     return paths
 
 

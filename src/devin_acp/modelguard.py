@@ -48,7 +48,7 @@ def _shared_model(start: Path | None = None) -> str | None:
     env = marker.get("env", "env")
     if not isinstance(store, str) or not isinstance(env, str):
         return None
-    path = root / store / "_shared" / env / "devin.env"
+    path = root / store / "_shared" / env / "models.env"
     try:
         lines = path.read_text().splitlines()
     except OSError:

@@ -75,7 +75,7 @@ def test_workspace_env_model_is_validated(tmp_path, monkeypatch):
     (tmp_path / ".workspace.json").write_text(
         json.dumps({"store": "config", "env": "env"})
     )
-    env_file = tmp_path / "config" / "_shared" / "env" / "devin.env"
+    env_file = tmp_path / "config" / "_shared" / "env" / "models.env"
     env_file.parent.mkdir(parents=True)
     env_file.write_text("DEVIN_MODEL=free-low\n")
     monkeypatch.setattr("devin_acp.modelguard.subprocess.run", _models_run())

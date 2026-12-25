@@ -66,7 +66,7 @@ def test_shared_devin_env_loads_model(tmp_path, monkeypatch):
     _workspace_store(workspace)
     shared = workspace / "config" / "_shared" / "env"
     shared.mkdir(parents=True)
-    (shared / "devin.env").write_text("DEVIN_MODEL=shared-model\n")
+    (shared / "models.env").write_text("DEVIN_MODEL=shared-model\n")
     repo = workspace / "tool-review-watch"
     repo.mkdir()
     monkeypatch.setattr(main, "REPO_ROOT", repo)
@@ -85,7 +85,7 @@ def test_project_store_overrides_shared_devin_env(tmp_path, monkeypatch):
     project.write_text("DEVIN_MODEL=project-model\n")
     shared = workspace / "config" / "_shared" / "env"
     shared.mkdir(parents=True)
-    (shared / "devin.env").write_text("DEVIN_MODEL=shared-model\n")
+    (shared / "models.env").write_text("DEVIN_MODEL=shared-model\n")
     repo = workspace / "tool-review-watch"
     repo.mkdir()
     monkeypatch.setattr(main, "REPO_ROOT", repo)

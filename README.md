@@ -30,11 +30,18 @@ uv sync
 uv run python -m review_watch
 ```
 
-Or run as a launchd agent: add a `launchd/review-watch.plist` template under the workspace scripts repo and run its bootstrap, which renders `~/Library/LaunchAgents/com.<lab>.review-watch.plist`.
+Or run as a launchd agent on macOS: install a user LaunchAgent plist that runs
+`uv run python -m review_watch` with this checkout as the working directory.
 
 ## Configuration
 
-Settings resolve in order: process environment, repo `.env.local`, the project workspace store, then the shared Devin store. The project store is `config/projects/tool-review-watch/config/review-watch.env`; the shared model store is `config/_shared/env/devin.env`. Both are `KEY=VALUE` files found by walking up from the repo to `.workspace.json`. `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/<lab>.json` or `registry/identity/<lab>.json`), the repos root to the workspace root, and everything else to the defaults below.
+Settings resolve in order: process environment, repo `.env.local`, then
+optional `KEY=VALUE` env files discovered by walking up from the checkout to a
+`.workspace.json` marker: a per-repo `review-watch.env` and a shared
+`models.env`. `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit
+path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity
+manifest when one exists, the repos root to the workspace root, and everything
+else to the defaults below.
 
 | Env var                        | Default                | Purpose                                                                                                     |
 | ------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -47,7 +54,7 @@ Settings resolve in order: process environment, repo `.env.local`, the project w
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto`                 | Bridge permission answering: `auto` allows, `readonly` rejects                                              |
 | `REVIEW_WATCH_LEGACY_MODE`     | unset                  | Mode to attribute pre-mode dedupe records to; unset keeps them unused                                       |
 | `REVIEW_WATCH_MODEL`           | `DEVIN_MODEL`          | Requested watcher model; every bridge fails closed unless the resolved alias is Free tier                   |
-| `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by `config/_shared/env/devin.env`                                                     |
+| `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by the shared `models.env` store                                                    |
 | `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
 | `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
 | `REVIEW_WATCH_HARVEST`         | `1`                    | Harvest generalizable review lessons from merged PRs                                                        |
@@ -95,8 +102,8 @@ The attestation lives in `.git/review-fix/` (never committed), binds the exact
 commit and default-branch commit, and expires the moment either moves.
 
 Deployment is fleet-wide, never per repo: build the self-contained hook once
-and place it in the lab's shared hooks directory, which every clone already
-uses through `core.hooksPath`:
+and place it in a shared hooks directory that every clone uses through
+`core.hooksPath`:
 
 ```bash
 uv run python scripts/build_hook.py > /path/to/shared-githooks/pre-push && chmod +x /path/to/shared-githooks/pre-push
