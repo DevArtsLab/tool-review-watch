@@ -255,11 +255,13 @@ class LessonsPublisher:
             git_dir = self.clone / git_dir
         att = read_attestation(git_dir)
         head = _out(self.clone, "rev-parse", "HEAD")
+        _, default_tip = self._default_ref_tip()
         return bool(
             att
             and att.get("verdict") == "clean"
             and att.get("valid_for_push")
             and att.get("head") == head
+            and att.get("base") == default_tip
         )
 
     def _publish_pending(self) -> bool:

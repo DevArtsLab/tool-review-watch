@@ -19,6 +19,8 @@ import threading
 import time
 from pathlib import Path
 
+from .modelguard import ModelPolicyError, resolve_free_model
+
 
 class AcpError(Exception):
     pass
@@ -58,12 +60,15 @@ class AcpBridge:
             raise ValueError(f"unknown permission_mode: {permission_mode!r}")
         if agent_type not in self.AGENT_TYPES:
             raise ValueError(f"unknown agent_type: {agent_type!r}")
+        try:
+            model = resolve_free_model(model, start=Path(cwd))
+        except ModelPolicyError as e:
+            raise AcpError(str(e)) from e
         self.cwd = cwd
-        argv = [_devin_bin(), "acp"]
+        self.model = model
+        argv = [_devin_bin(), "acp", "--model", model]
         if agent_type:
             argv += ["--agent-type", agent_type]
-        if model:
-            argv += ["--model", model]
         self.proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,

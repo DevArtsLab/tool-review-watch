@@ -10,6 +10,9 @@ from review_watch.watcher import (
     _comment_text,
     _harvest_instruction,
     _instruction,
+    _prepare_pr_worktree,
+    _published_head,
+    _safe_branch,
     _unhandled_review,
 )
 
@@ -197,6 +200,43 @@ def _open_pr(repo, number):
     return {"number": number, "repository": {"nameWithOwner": repo}}
 
 
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True
+    )
+
+
+def _git_out(cwd, *args):
+    return _git(cwd, *args).stdout.strip()
+
+
+def _pr_repo(tmp_path):
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+    no_hooks = tmp_path / "no-hooks"
+    no_hooks.mkdir()
+    _git(seed, "config", "user.email", "t@t.t")
+    _git(seed, "config", "user.name", "t")
+    _git(seed, "config", "core.hooksPath", str(no_hooks))
+    (seed / "app.txt").write_text("main\n")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "init")
+    _git(seed, "remote", "add", "origin", str(remote))
+    _git(seed, "push", "-u", "origin", "main")
+    _git(seed, "checkout", "-b", "feat/x")
+    (seed / "app.txt").write_text("change\n")
+    _git(seed, "commit", "-am", "change")
+    _git(seed, "push", "-u", "origin", "feat/x")
+    source = tmp_path / "repo"
+    subprocess.run(["git", "clone", str(remote), str(source)], check=True, capture_output=True)
+    _git(source, "config", "user.email", "t@t.t")
+    _git(source, "config", "user.name", "t")
+    _git(source, "config", "core.hooksPath", str(no_hooks))
+    return source, _git_out(seed, "rev-parse", "HEAD")
+
+
 def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
     monkeypatch.setattr(gh, "open_prs", lambda o: prs if prs is not None else [])
     monkeypatch.setattr(
@@ -208,6 +248,10 @@ def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
         },
     )
     monkeypatch.setattr(watcher, "_clone_path", lambda repo, root, auto: tmp_path)
+    monkeypatch.setattr(
+        watcher, "_prepare_pr_worktree", lambda *args: (tmp_path, "base-sha")
+    )
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: None)
     monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
     return watcher.Watcher(
         org,
@@ -216,6 +260,68 @@ def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
         trusted_logins=TRUSTED,
         permission_mode=mode,
     )
+
+
+def test_safe_branch_rejects_shell_and_ref_ambiguity():
+    assert _safe_branch("feat/x")
+    assert not _safe_branch("feat;x")
+    assert not _safe_branch("feat..x")
+    assert not _safe_branch("feat@{x}")
+
+
+def test_prepare_pr_worktree_detaches_outside_user_checkout(tmp_path):
+    source, remote_head = _pr_repo(tmp_path)
+    original_branch = _git_out(source, "branch", "--show-current")
+
+    worktree, base = _prepare_pr_worktree(
+        source, tmp_path / "data", "o/repo", 7, "feat/x"
+    )
+
+    assert base == remote_head
+    assert worktree.parent == tmp_path / "data" / "worktrees" / "repo"
+    assert _git_out(worktree, "rev-parse", "HEAD") == remote_head
+    assert _git_out(worktree, "branch", "--show-current") == ""
+    assert _git_out(source, "branch", "--show-current") == original_branch
+
+
+def test_published_head_requires_pushed_clean_tip(tmp_path):
+    source, remote_head = _pr_repo(tmp_path)
+    worktree, base = _prepare_pr_worktree(
+        source, tmp_path / "data", "o/repo", 7, "feat/x"
+    )
+
+    assert _published_head(worktree, "feat/x", base) == "remote PR branch did not change"
+
+    (worktree / "fix.txt").write_text("fix\n")
+    _git(worktree, "add", "fix.txt")
+    _git(worktree, "commit", "-m", "fix")
+    _git(worktree, "push", "origin", "HEAD:refs/heads/feat/x")
+
+    assert _published_head(worktree, "feat/x", base) is None
+    published = _git_out(worktree, "rev-parse", "HEAD")
+
+    (worktree / "unpublished.txt").write_text("unpublished\n")
+    _git(worktree, "add", "unpublished.txt")
+    _git(worktree, "commit", "-m", "unpublished")
+    assert _published_head(worktree, "feat/x", base) == (
+        "published tip does not match machine worktree HEAD"
+    )
+    _git(worktree, "reset", "--hard", published)
+
+    (worktree / "dirty.txt").write_text("dirty\n")
+    assert _published_head(worktree, "feat/x", base) == (
+        "machine worktree still has uncommitted changes"
+    )
+    assert remote_head != _git_out(worktree, "rev-parse", "HEAD")
+
+
+def test_dispatch_does_not_mark_without_published_head(tmp_path, monkeypatch):
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: "not pushed")
+
+    assert w.poll_once() == 0
+    assert not w.state.handled("o/b#1@auto", 7)
 
 
 def test_readonly_marks_do_not_block_auto(tmp_path, monkeypatch):

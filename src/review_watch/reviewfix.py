@@ -628,7 +628,12 @@ def run_gate(
             if reviewer is None or not getattr(reviewer, "alive", True):
                 if reviewer is not None:
                     reviewer.close()
-                reviewer = _spawn("review", permission_mode="readonly", agent_type="review")
+                try:
+                    reviewer = _spawn(
+                        "review", permission_mode="readonly", agent_type="review"
+                    )
+                except AcpError as e:
+                    raise GateError(f"review session failed to start: {e}") from None
             try:
                 reply = reviewer.prompt(review_prompt(state, payload), timeout=1800)
             except AcpError as e:
@@ -647,7 +652,10 @@ def run_gate(
             if fixer is None or not getattr(fixer, "alive", True):
                 if fixer is not None:
                     fixer.close()
-                fixer = _spawn("fix", permission_mode="auto")
+                try:
+                    fixer = _spawn("fix", permission_mode="auto")
+                except AcpError as e:
+                    raise GateError(f"fix session failed to start: {e}") from None
             try:
                 fix_reply = fixer.prompt(fix_prompt(findings, round_no), timeout=2400)
             except AcpError as e:

@@ -2,9 +2,10 @@
 
 Local watcher that closes the loop on PR review comments. It polls every
 open PR in the org; when unresolved review threads it has not handled exist,
-it hands the fix to a local `devin acp` session rooted
-at that repo's checkout. Local Devin checks out the PR's head branch, fixes,
-and pushes back to the same branch; reviewers then re-review. Merged-PR review
+it creates or reuses a machine-managed detached worktree under `data/worktrees/`
+and hands the fix to a local `devin acp` session rooted there. Local Devin fixes,
+commits, and pushes the worktree HEAD to the PR branch; the watcher marks the
+comments handled only after verifying the published remote tip. Merged-PR review
 lessons are written in a dedicated `agent-skills` clone, committed on one rolling
 branch, reviewed with `review-fix`, pushed, and left to the repository's PR
 automation.
@@ -14,7 +15,7 @@ automation.
 - `src/devin_acp/` — minimal ACP client library for a local `devin acp`
   subprocess (one bridge per repo cwd, permission requests auto-allowed)
 - `src/review_watch/` — poller, GitHub GraphQL reads via `gh`, dedupe state
-- `data/` — runtime state and logs (gitignored)
+- `data/` — runtime state, cached sessions, and machine worktrees (gitignored)
 
 ## Requirements
 
@@ -33,7 +34,7 @@ Or run as a launchd agent: add a `launchd/review-watch.plist` template under the
 
 ## Configuration
 
-Settings resolve in order: process environment, repo `.env.local`, then the workspace config store. The store is found by walking up from the repo to `.workspace.json`, then reading `config/projects/tool-review-watch/config/review-watch.env` (a `KEY=VALUE` file). `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/<lab>.json` or `registry/identity/<lab>.json`), the repos root to the workspace root, and everything else to the defaults below.
+Settings resolve in order: process environment, repo `.env.local`, the project workspace store, then the shared Devin store. The project store is `config/projects/tool-review-watch/config/review-watch.env`; the shared model store is `config/_shared/env/devin.env`. Both are `KEY=VALUE` files found by walking up from the repo to `.workspace.json`. `REVIEW_WATCH_CONFIG` replaces file discovery with an explicit path. `REVIEW_WATCH_ORG` falls back to `github.org` in the workspace identity manifest (`config/identity/<lab>.json` or `registry/identity/<lab>.json`), the repos root to the workspace root, and everything else to the defaults below.
 
 | Env var                        | Default                | Purpose                                                                                                     |
 | ------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -45,7 +46,8 @@ Settings resolve in order: process environment, repo `.env.local`, then the work
 | `REVIEW_WATCH_TRUSTED_AUTHORS` | `devin-ai-integration` | Comma-separated logins allowed to trigger dispatches, in addition to org members, owners, and collaborators |
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto`                 | Bridge permission answering: `auto` allows, `readonly` rejects                                              |
 | `REVIEW_WATCH_LEGACY_MODE`     | unset                  | Mode to attribute pre-mode dedupe records to; unset keeps them unused                                       |
-| `REVIEW_WATCH_MODEL`           | unset                  | Model passed to each watcher Devin bridge session                                                           |
+| `REVIEW_WATCH_MODEL`           | `DEVIN_MODEL`          | Requested watcher model; every bridge fails closed unless the resolved alias is Free tier                   |
+| `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by `config/_shared/env/devin.env`                                                     |
 | `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
 | `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
 | `REVIEW_WATCH_HARVEST`         | `1`                    | Harvest generalizable review lessons from merged PRs                                                        |
@@ -86,7 +88,8 @@ uv run review-fix --dry-run       # inspect without starting sessions
 ```
 
 `--model` selects the model for the review and fix sessions (env:
-`REVIEW_FIX_MODEL`).
+`REVIEW_FIX_MODEL`, then shared `DEVIN_MODEL`). All selected models are
+validated against the account's free tier before a session starts.
 
 The attestation lives in `.git/review-fix/` (never committed), binds the exact
 commit and default-branch commit, and expires the moment either moves.

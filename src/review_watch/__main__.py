@@ -35,6 +35,7 @@ def _config_paths() -> list[Path]:
     if ws := _workspace_root():
         store = ws / "config" / "projects" / SLUG / "config"
         paths.append(store / "review-watch.env")
+        paths.append(ws / "config" / "_shared" / "env" / "devin.env")
     return paths
 
 
@@ -146,7 +147,7 @@ def main() -> int:
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
     refresh_hook_artifact(repos_root)
-    model = os.getenv("REVIEW_WATCH_MODEL")
+    model = os.getenv("REVIEW_WATCH_MODEL") or os.getenv("DEVIN_MODEL")
     watcher = Watcher(
         org,
         repos_root,
