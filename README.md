@@ -10,6 +10,17 @@ lessons are written in a dedicated `agent-skills` clone, committed on one rollin
 branch, reviewed with `review-fix`, pushed, and left to the repository's PR
 automation.
 
+Each poll also runs a deterministic merge queue per repo. Open same-repo PRs
+are ordered by branch containment (a PR whose head contains another PR's head
+merges after it), then by PR number. Only the first candidate is advanced per
+poll: when it is `BEHIND`, `CONFLICTING`, `DIRTY`, or carries a failing check
+rollup, a `devin acp` session in the same detached worktree merges the default
+branch, resolves conflicts, fixes failing checks, and pushes the PR branch.
+Drafts, cross-repository PRs, `CHANGES_REQUESTED` reviews, and unresolved
+threads are left to the review loop; mergeable PRs are left to the repo's
+merge automation. Queue dispatches back off on failure, keyed to the remote
+head so a new push retries immediately.
+
 ## Layout
 
 - `src/devin_acp/` — minimal ACP client library for a local `devin acp`
@@ -54,7 +65,7 @@ else to the defaults below.
 | `REVIEW_WATCH_PERMISSION_MODE` | `auto`                 | Bridge permission answering: `auto` allows, `readonly` rejects                                              |
 | `REVIEW_WATCH_LEGACY_MODE`     | unset                  | Mode to attribute pre-mode dedupe records to; unset keeps them unused                                       |
 | `REVIEW_WATCH_MODEL`           | `DEVIN_MODEL`          | Requested watcher model; every bridge fails closed unless the resolved alias is Free tier                   |
-| `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by the shared `models.env` store                                                    |
+| `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by the shared `models.env` store                                                      |
 | `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
 | `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
 | `REVIEW_WATCH_HARVEST`         | `1`                    | Harvest generalizable review lessons from merged PRs                                                        |

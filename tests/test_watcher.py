@@ -12,6 +12,9 @@ from review_watch.watcher import (
     _instruction,
     _prepare_pr_worktree,
     _published_head,
+    _queue_instruction,
+    _queue_needs_agent,
+    _queue_order,
     _safe_branch,
     _unhandled_review,
 )
@@ -196,8 +199,35 @@ class _Bridge:
         pass
 
 
-def _open_pr(repo, number):
-    return {"number": number, "repository": {"nameWithOwner": repo}}
+def _open_pr(repo, number, head="feat/x"):
+    return {
+        "number": number,
+        "headRefName": head,
+        "repository": {"nameWithOwner": repo},
+    }
+
+
+def _queue_detail(
+    merge_state="CLEAN",
+    check_state="SUCCESS",
+    decision="APPROVED",
+    threads=None,
+    head="head-sha",
+    draft=False,
+    cross_repo=False,
+):
+    return {
+        "state": "OPEN",
+        "isDraft": draft,
+        "isCrossRepository": cross_repo,
+        "headRefName": "feat/x",
+        "headRefOid": head,
+        "baseRefName": "main",
+        "mergeStateStatus": merge_state,
+        "reviewDecision": decision,
+        "reviewThreads": {"nodes": threads or []},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": check_state}}}]},
+    }
 
 
 def _git(cwd, *args):
@@ -246,6 +276,12 @@ def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
             "headRefName": "feat/x",
             "reviewThreads": {"nodes": [_thread(comment_ids=(7,))]},
         },
+    )
+    monkeypatch.setattr(gh, "pr_queue_state", lambda repo, n: _queue_detail())
+    monkeypatch.setattr(
+        watcher,
+        "_queue_order",
+        lambda source, prs: sorted(prs, key=lambda p: p.get("number") or 0),
     )
     monkeypatch.setattr(watcher, "_clone_path", lambda repo, root, auto: tmp_path)
     monkeypatch.setattr(
@@ -996,3 +1032,150 @@ def test_sweep_keeps_doctored_auto_sync_merge(tmp_path):
     git("commit", "-m", "merge origin/main into feat (review-watch auto-sync)")
     git("checkout", "main")
     assert not sweep_merged_branch(tmp_path, "feat", merged_head)
+
+
+def test_queue_needs_agent_states():
+    assert not _queue_needs_agent(_queue_detail())
+    assert _queue_needs_agent(_queue_detail(merge_state="CONFLICTING"))
+    assert _queue_needs_agent(_queue_detail(merge_state="BEHIND"))
+    assert _queue_needs_agent(_queue_detail(merge_state="DIRTY"))
+    assert _queue_needs_agent(_queue_detail(check_state="FAILURE"))
+    assert _queue_needs_agent(_queue_detail(check_state="ERROR"))
+    assert not _queue_needs_agent(_queue_detail(merge_state="BLOCKED"))
+    assert not _queue_needs_agent(_queue_detail(merge_state="UNKNOWN"))
+    assert not _queue_needs_agent(_queue_detail(decision="CHANGES_REQUESTED"))
+    assert not _queue_needs_agent(_queue_detail(draft=True))
+    assert not _queue_needs_agent(_queue_detail(cross_repo=True))
+    assert not _queue_needs_agent(_queue_detail(threads=[{"isResolved": False}]))
+    closed = _queue_detail(merge_state="CONFLICTING")
+    closed["state"] = "MERGED"
+    assert not _queue_needs_agent(closed)
+
+
+def test_queue_order_stacked_branches_dependency_first(tmp_path):
+    source, _ = _pr_repo(tmp_path)
+    _git(source, "fetch", "origin")
+    _git(source, "checkout", "-b", "feat/base", "origin/main")
+    (source / "base.txt").write_text("base\n")
+    _git(source, "add", "base.txt")
+    _git(source, "commit", "-m", "base")
+    _git(source, "push", "-u", "origin", "feat/base")
+    _git(source, "checkout", "-b", "feat/stacked", "feat/base")
+    (source / "stacked.txt").write_text("stacked\n")
+    _git(source, "add", "stacked.txt")
+    _git(source, "commit", "-m", "stacked")
+    _git(source, "push", "-u", "origin", "feat/stacked")
+    _git(source, "checkout", "main")
+
+    prs = [
+        _open_pr("o/repo", 2, "feat/stacked"),
+        _open_pr("o/repo", 1, "feat/base"),
+    ]
+    ordered = _queue_order(source, prs)
+    assert [p["number"] for p in ordered] == [1, 2]
+
+
+def test_queue_instruction_marks_scope_and_push():
+    text = _queue_instruction("a/b", 3, "feat/x", "main", "CONFLICTING", "SUCCESS")
+    assert "mergeStateStatus=CONFLICTING" in text
+    assert "origin/main" in text
+    assert "git push origin HEAD:refs/heads/feat/x" in text
+    assert "Do not rebase" in text
+    assert "detached worktree" in text
+
+
+def test_merge_queue_dispatches_conflicting_pr(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(
+        gh,
+        "pr_review_state",
+        lambda repo, n: {"reviewThreads": {"nodes": [_thread(resolved=True)]}},
+    )
+    monkeypatch.setattr(
+        gh, "pr_queue_state", lambda repo, n: _queue_detail(merge_state="CONFLICTING")
+    )
+
+    assert w.poll_once() == 1
+    assert len(_Bridge.prompts) == 1
+    assert "mergeStateStatus=CONFLICTING" in _Bridge.prompts[0]
+
+
+def test_merge_queue_skips_clean_pr(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(
+        gh,
+        "pr_review_state",
+        lambda repo, n: {"reviewThreads": {"nodes": [_thread(resolved=True)]}},
+    )
+
+    assert w.poll_once() == 0
+    assert not _Bridge.prompts
+
+
+def test_merge_queue_backs_off_and_retries_on_new_head(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(
+        gh,
+        "pr_review_state",
+        lambda repo, n: {"reviewThreads": {"nodes": [_thread(resolved=True)]}},
+    )
+    detail = _queue_detail(merge_state="CONFLICTING", head="sha-1")
+    monkeypatch.setattr(gh, "pr_queue_state", lambda repo, n: detail)
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: "not pushed")
+
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
+
+    detail["headRefOid"] = "sha-2"
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 2
+
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: None)
+    detail["headRefOid"] = "sha-3"
+    assert w.poll_once() == 1
+    assert len(_Bridge.prompts) == 3
+    assert not [k for k in w.state.data.get("backoff", {}) if k.startswith("queue:")]
+
+
+def test_merge_queue_processes_only_first_candidate(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1), _open_pr("o/b", 2)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(
+        gh,
+        "pr_review_state",
+        lambda repo, n: {"reviewThreads": {"nodes": [_thread(resolved=True)]}},
+    )
+    monkeypatch.setattr(
+        gh, "pr_queue_state", lambda repo, n: _queue_detail(merge_state="CONFLICTING")
+    )
+
+    assert w.poll_once() == 1
+    assert len(_Bridge.prompts) == 1
+    assert "#1" in _Bridge.prompts[0]
+
+
+def test_merge_queue_dry_run_dispatches_nothing(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    w.dry_run = True
+    monkeypatch.setattr(
+        gh,
+        "pr_review_state",
+        lambda repo, n: {"reviewThreads": {"nodes": [_thread(resolved=True)]}},
+    )
+    monkeypatch.setattr(
+        gh, "pr_queue_state", lambda repo, n: _queue_detail(merge_state="CONFLICTING")
+    )
+
+    assert w.poll_once() == 0
+    assert not _Bridge.prompts

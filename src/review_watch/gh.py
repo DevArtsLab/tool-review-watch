@@ -104,6 +104,37 @@ def thread_comments(thread_id: str, before: str | None) -> dict:
     return _graphql(_THREAD_COMMENTS, thread=thread_id, cursor=before)["node"]["comments"]
 
 
+_PR_QUEUE_STATE = """
+query($owner: String!, $name: String!, $pr: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      state
+      number
+      createdAt
+      isDraft
+      isCrossRepository
+      headRefName
+      headRefOid
+      baseRefName
+      mergeStateStatus
+      reviewDecision
+      reviewThreads(first: 100) {
+        nodes { isResolved }
+      }
+      commits(last: 1) {
+        nodes { commit { statusCheckRollup { state } } }
+      }
+    }
+  }
+}
+"""
+
+
+def pr_queue_state(repo: str, number: int) -> dict:
+    owner, name = repo.split("/", 1)
+    return _graphql(_PR_QUEUE_STATE, owner=owner, name=name, pr=number)["repository"]["pullRequest"]
+
+
 _PR_STATE = """
 query($owner: String!, $name: String!, $pr: Int!) {
   repository(owner: $owner, name: $name) {

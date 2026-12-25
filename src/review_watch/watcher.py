@@ -294,6 +294,84 @@ def _instruction(repo: str, number: int, branch: str, comments: list) -> str:
     )
 
 
+def _queue_instruction(
+    repo: str, number: int, branch: str, base: str, merge_state: str, check_state: str
+) -> str:
+    return (
+        f"Pull request #{number} in {repo} is not merge-ready: "
+        f"mergeStateStatus={merge_state}, statusCheckRollup={check_state}. "
+        "Work only in this machine-managed detached worktree; do not inspect, "
+        "check out, or modify any other checkout. Fetch and merge "
+        f"origin/{base} into this HEAD, resolve every conflict, inspect and "
+        "fix any failing required checks, run the repo's checks, commit all "
+        "intended changes, and push this worktree HEAD to the PR branch with "
+        f"`git push origin HEAD:refs/heads/{branch}`. Preserve unrelated "
+        "changes. Do not rebase, squash, force-push, create or switch branches, "
+        "or open a new pull request. Leave the worktree clean."
+    )
+
+
+def _queue_order(source: Path, prs: list[dict]) -> list[dict]:
+    """Dependency-aware deterministic order: contained heads first, then PR number."""
+    heads: dict[int, str] = {}
+    for pr in prs:
+        branch = pr.get("headRefName") or ""
+        number = pr.get("number")
+        if not isinstance(number, int) or not _safe_branch(branch):
+            continue
+        if not _fetch_pr_branch(source, branch):
+            continue
+        head = _git(
+            source,
+            "rev-parse",
+            "--verify",
+            f"refs/remotes/origin/{branch}^{{commit}}",
+        ).strip()
+        if head:
+            heads[number] = head
+
+    depth: dict[int, int] = {}
+    for number, head in heads.items():
+        depth[number] = sum(
+            1
+            for other in heads.values()
+            if other != head and _git_ok(source, "merge-base", "--is-ancestor", other, head)
+        )
+    return sorted(
+        prs,
+        key=lambda pr: (depth.get(pr.get("number") or -1, 999), pr.get("number") or 0),
+    )
+
+
+def _queue_check_state(detail: dict) -> str:
+    commits = detail.get("commits") or {}
+    nodes = commits.get("nodes") or []
+    if not nodes:
+        return ""
+    rollup = (nodes[0].get("commit") or {}).get("statusCheckRollup") or {}
+    return rollup.get("state") or ""
+
+
+def _queue_needs_agent(detail: dict) -> bool:
+    if detail.get("state") != "OPEN" or detail.get("isDraft"):
+        return False
+    if detail.get("isCrossRepository"):
+        return False
+    if detail.get("reviewDecision") == "CHANGES_REQUESTED":
+        return False
+    threads = detail.get("reviewThreads") or {}
+    if any(not t.get("isResolved", True) for t in threads.get("nodes", [])):
+        return False
+    merge_state = detail.get("mergeStateStatus") or ""
+    if merge_state in {"BEHIND", "CONFLICTING", "DIRTY"}:
+        return True
+    return _queue_check_state(detail) in {"ERROR", "FAILURE"}
+
+
+def _queue_key(repo: str, number: int, head: str, mode: str) -> str:
+    return f"queue:{repo}:{number}:{head}:{mode}"
+
+
 def _git(repo: Path, *args: str, timeout: int = 30) -> str:
     try:
         r = subprocess.run(
@@ -587,7 +665,8 @@ class Watcher:
     def poll_once(self) -> int:
         dispatched = 0
         active: set[str] = set()
-        for pr in gh.open_prs(self.org):
+        open_prs = gh.open_prs(self.org)
+        for pr in open_prs:
             repo = pr["repository"]["nameWithOwner"]
             key = f"{repo}#{pr['number']}"
             active.add(key)
@@ -636,6 +715,7 @@ class Watcher:
                 self.state.mark(dedupe_key, c["databaseId"])
             self.state.clear_backoff(dedupe_key)
             dispatched += 1
+        dispatched += self._merge_queue(open_prs)
         if self.harvest:
             dispatched += self._harvest_merged()
         if self.sync_local:
@@ -646,6 +726,86 @@ class Watcher:
         self.state.retire(self._retired(active))
         if not self.dry_run:
             self._prune_worktrees(active)
+        return dispatched
+
+    def _merge_queue(self, prs: list[dict]) -> int:
+        """Advance at most the first merge candidate in each repo's queue."""
+        by_repo: dict[str, list[dict]] = {}
+        for pr in prs:
+            repo = (pr.get("repository") or {}).get("nameWithOwner") or ""
+            if repo:
+                by_repo.setdefault(repo, []).append(pr)
+
+        dispatched = 0
+        for repo, candidates in sorted(by_repo.items()):
+            source = _clone_path(repo, self.repos_root, self.auto_clone)
+            if not source:
+                log.warning("merge queue has no local checkout for %s", repo)
+                continue
+            ordered = _queue_order(source, candidates)
+            if not ordered:
+                continue
+            pr = ordered[0]
+            number = pr.get("number")
+            if not isinstance(number, int):
+                continue
+            key = f"{repo}#{number}"
+            try:
+                detail = gh.pr_queue_state(repo, number)
+            except Exception as e:
+                log.warning("merge queue state failed for %s: %s", key, e)
+                continue
+            if not detail or not _queue_needs_agent(detail):
+                continue
+
+            branch = detail.get("headRefName") or ""
+            base = detail.get("baseRefName") or ""
+            head = detail.get("headRefOid") or ""
+            merge_state = detail.get("mergeStateStatus") or "UNKNOWN"
+            check_state = _queue_check_state(detail) or "NONE"
+            if not (_safe_branch(branch) and _safe_branch(base) and head):
+                log.warning("merge queue refusing unsafe refs for %s", key)
+                continue
+            if self.dry_run:
+                log.info(
+                    "dry-run merge queue %s state=%s checks=%s",
+                    key,
+                    merge_state,
+                    check_state,
+                )
+                continue
+            queue_key = _queue_key(repo, number, head, self.permission_mode)
+            prefix = f"queue:{repo}:{number}:"
+            for stale in [
+                k
+                for k in self.state.data.get("backoff", {})
+                if k.startswith(prefix) and k != queue_key
+            ]:
+                self.state.clear_backoff(stale)
+            if not self.state.dispatch_ready(queue_key):
+                log.info("merge queue backing off %s after dispatch failures", key)
+                continue
+            prepared = _prepare_pr_worktree(source, self.data_dir, repo, number, branch)
+            if not prepared:
+                self.state.backoff_dispatch(queue_key)
+                continue
+            cwd, remote_head = prepared
+            instruction = _queue_instruction(repo, number, branch, base, merge_state, check_state)
+            log.info("dispatching merge queue %s state=%s checks=%s", key, merge_state, check_state)
+            try:
+                reply = self._bridge(cwd).prompt(instruction)
+                log.info("%s merge queue reply: %.200s", key, reply)
+            except AcpError as e:
+                log.error("%s merge queue dispatch failed: %s", key, e)
+                self.state.backoff_dispatch(queue_key)
+                continue
+            problem = _published_head(cwd, branch, remote_head)
+            if problem:
+                log.error("%s merge queue not published: %s", key, problem)
+                self.state.backoff_dispatch(queue_key)
+                continue
+            self.state.clear_backoff(queue_key)
+            dispatched += 1
         return dispatched
 
     def _drop_bridge(self, cwd: str) -> None:

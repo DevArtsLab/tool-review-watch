@@ -411,6 +411,9 @@ def review_prompt(state: GitState, payload: str) -> str:
     parts += [
         "",
         "Judge correctness, security, error handling, and completeness of what the diff does.",
+        "Report only defects that require a change to this diff. Do not report "
+        "observations, questions, confirmations of intent, style preferences, or "
+        "issues that predate this diff. When in doubt, the verdict is clean.",
         REVIEW_CONTRACT,
     ]
     return "\n".join(parts)
