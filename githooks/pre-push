@@ -129,13 +129,14 @@ def chain_repo_hook(push_input: str) -> int:
 
 
 def lab_name() -> str:
-    hooks_dir = Path(__file__).resolve().parent
-    conf = hooks_dir.parent / "lab.conf"
+    top = git("rev-parse", "--show-toplevel")
+    root = Path(top) if top else Path.cwd()
+    conf = root / "scripts" / "lab.conf"
     if conf.is_file():
         for line in conf.read_text().splitlines():
             if line.startswith("LAB_NAME="):
                 return line.split("=", 1)[1].strip()
-    return hooks_dir.parent.parent.name
+    return root.name
 
 
 def is_private_path(name: str) -> bool:
@@ -149,13 +150,18 @@ def agent_unlocked() -> bool:
     return (Path.home() / ".config" / lab_name() / "agent-unlocked").exists()
 
 
-def unencrypted_private_files(commit: str) -> list[str]:
-    out = subprocess.run(
+def unencrypted_private_files(commit: str) -> tuple[list[str], str]:
+    r = subprocess.run(
         ["git", "ls-tree", "-r", "-z", commit],
         capture_output=True,
-    ).stdout
+    )
+    if r.returncode:
+        return [], (
+            r.stderr.decode("utf-8", "replace").strip()
+            or f"git ls-tree exited {r.returncode}"
+        )
     bad = []
-    for entry in out.split(b"\x00"):
+    for entry in r.stdout.split(b"\x00"):
         if not entry:
             continue
         meta, _, name_b = entry.partition(b"\t")
@@ -167,10 +173,12 @@ def unencrypted_private_files(commit: str) -> list[str]:
             continue
         blob = subprocess.run(
             ["git", "cat-file", "blob", parts[2].decode()], capture_output=True
-        ).stdout
-        if not blob.startswith(b"\x00GITCRYPT"):
+        )
+        if blob.returncode:
+            return [], f"git cat-file failed for {name} (exit {blob.returncode})"
+        if not blob.stdout.startswith(b"\x00GITCRYPT"):
             bad.append(name)
-    return bad
+    return bad, ""
 
 
 def main() -> int:
@@ -249,9 +257,19 @@ def main() -> int:
             failures.append((name, f"content scan found {len(scan_blockers)} blocker(s)"))
             continue
         pushed = git("rev-list", f"{scan_base}..{commit}").splitlines() or [commit]
-        bad_private = sorted(
-            {p for rev in pushed for p in unencrypted_private_files(rev)}
-        )
+        bad_private: set[str] = set()
+        private_err = ""
+        for rev in pushed:
+            names, private_err = unencrypted_private_files(rev)
+            if private_err:
+                break
+            bad_private.update(names)
+        if private_err:
+            failures.append(
+                (name, f"private-file scan failed ({private_err}); failing closed")
+            )
+            continue
+        bad_private = sorted(bad_private)
         if bad_private:
             for p in bad_private:
                 print(
