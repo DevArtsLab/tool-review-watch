@@ -404,8 +404,9 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
 
     Squash merges defeat git cherry patch-equivalence, so the safe identity
     test is the PR head sha itself: every commit on the branch went through
-    the merged PR. Worktree-safe: no checkout or pull, and git refuses to
-    delete a branch checked out in any worktree.
+    the merged PR. If the branch is checked out in cwd, first switch to the
+    default branch (only on a clean tree) and fast-forward it to origin;
+    git refuses to delete a branch checked out in any other worktree.
     """
     if not branch or not merged_head:
         return False
