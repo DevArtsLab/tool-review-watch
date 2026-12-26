@@ -144,7 +144,7 @@ def lab_name() -> str:
 
 
 def is_private_path(name: str) -> bool:
-    return ".private" in name.rsplit("/", 1)[-1]
+    return bool(re.search(r"\.private(?:\.|/|$)", name))
 
 
 def agent_unlocked() -> bool:
