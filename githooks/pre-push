@@ -174,10 +174,10 @@ def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
             continue
         meta, _, name_b = line.partition(b"\t")
         fields = meta[1:].split(b" ")
-        if len(fields) != 5 or b"160000" in (fields[0], fields[1]):
+        if len(fields) != 5 or fields[1] == b"160000":
             continue
         sha = fields[3]
-        if sha == b"0" * 40:
+        if not sha.strip(b"0"):
             continue
         name = name_b.decode("utf-8", "surrogateescape")
         if not is_private_path(name):

@@ -513,3 +513,33 @@ class TestHookScan:
         r = self.run_hook(repo, self.push_line(repo), env=env)
         assert r.returncode == 0
         assert "agent-unlocked" in r.stderr
+
+    def test_private_file_deleted_only_not_flagged(self, repo):
+        priv_sha = commit(repo, "gone.private", "plain\n", "priv")
+        git(repo, "rm", "gone.private")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "rm",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo, remote_sha=priv_sha))
+        assert r.returncode == 0, r.stderr
+
+    def test_private_gitlink_replaced_by_plaintext_blocks(self, repo):
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},x.private")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "gitlink",
+        )
+        git(repo, "update-index", "--force-remove", "x.private")
+        (repo / "x.private").write_text("plain\n")
+        git(repo, "add", "x.private")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "replace",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "x.private" in r.stderr
