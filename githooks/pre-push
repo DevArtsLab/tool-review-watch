@@ -131,12 +131,16 @@ def chain_repo_hook(push_input: str) -> int:
 def lab_name() -> str:
     top = git("rev-parse", "--show-toplevel")
     root = Path(top) if top else Path.cwd()
-    conf = root / "scripts" / "lab.conf"
-    if conf.is_file():
-        for line in conf.read_text().splitlines():
-            if line.startswith("LAB_NAME="):
-                return line.split("=", 1)[1].strip()
-    return root.name
+    name = ""
+    try:
+        lines = (root / "scripts" / "lab.conf").read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, val = line.partition("=")
+        if key.strip() == "LAB_NAME":
+            name = val.strip().strip("\"'")
+    return name or root.name
 
 
 def is_private_path(name: str) -> bool:
@@ -151,40 +155,41 @@ def agent_unlocked() -> bool:
 
 
 def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
-    revs = subprocess.run(
-        ["git", "rev-list", "--objects", f"{base}..{commit}"],
+    changes = subprocess.run(
+        [
+            "git", "log", "-m", "--raw", "--no-renames", "--format=",
+            f"{base}..{commit}",
+        ],
         capture_output=True,
     )
-    if revs.returncode:
+    if changes.returncode:
         return [], (
-            revs.stderr.decode("utf-8", "replace").strip()
-            or f"git rev-list exited {revs.returncode}"
+            changes.stderr.decode("utf-8", "replace").strip()
+            or f"git log exited {changes.returncode}"
         )
-    types = subprocess.run(
-        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype) %(rest)"],
-        input=revs.stdout,
-        capture_output=True,
-    )
-    if types.returncode:
-        return [], (
-            types.stderr.decode("utf-8", "replace").strip()
-            or f"git cat-file exited {types.returncode}"
-        )
+    checked: dict[bytes, bool] = {}
     bad = set()
-    for line in types.stdout.splitlines():
-        sha, _, rest = line.partition(b" ")
-        objtype, _, name_b = rest.partition(b" ")
-        if objtype != b"blob":
+    for line in changes.stdout.splitlines():
+        if not line.startswith(b":"):
+            continue
+        meta, _, name_b = line.partition(b"\t")
+        fields = meta[1:].split(b" ")
+        if len(fields) != 5 or b"160000" in (fields[0], fields[1]):
+            continue
+        sha = fields[3]
+        if sha == b"0" * 40:
             continue
         name = name_b.decode("utf-8", "surrogateescape")
         if not is_private_path(name):
             continue
-        blob = subprocess.run(
-            ["git", "cat-file", "blob", sha.decode()], capture_output=True
-        )
-        if blob.returncode:
-            return [], f"git cat-file failed for {name} (exit {blob.returncode})"
-        if not blob.stdout.startswith(b"\x00GITCRYPT"):
+        if sha not in checked:
+            blob = subprocess.run(
+                ["git", "cat-file", "blob", sha.decode()], capture_output=True
+            )
+            if blob.returncode:
+                return [], f"git cat-file failed for {name} (exit {blob.returncode})"
+            checked[sha] = blob.stdout.startswith(b"\x00GITCRYPT")
+        if not checked[sha]:
             bad.add(name)
     return sorted(bad), ""
 

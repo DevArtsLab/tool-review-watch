@@ -477,3 +477,39 @@ class TestHookScan:
         r = self.run_hook(repo, self.push_line(repo))
         assert r.returncode == 1
         assert "late.private" in r.stderr
+
+    def test_private_blob_renamed_mid_range_still_blocks(self, repo):
+        commit(repo, "gone.private", "plain\n", "priv")
+        git(repo, "mv", "gone.private", "gone.txt")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "rename",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "gone.private" in r.stderr
+
+    def test_private_blob_also_at_plain_name_blocks(self, repo):
+        commit(repo, "z.private", "plain\n", "priv")
+        (repo / "a.copy.txt").write_text("plain\n")
+        git(repo, "add", "a.copy.txt")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "dup",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "z.private" in r.stderr
+
+    def test_agent_unlocked_uses_lab_conf_name(self, repo, tmp_path):
+        (repo / "scripts").mkdir()
+        (repo / "scripts" / "lab.conf").write_text('LAB_NAME = "acme"\n')
+        home = tmp_path / "home"
+        (home / ".config" / "acme" / "agent-unlocked").mkdir(parents=True)
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
+        env = {**os.environ, "HOME": str(home)}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 0
+        assert "agent-unlocked" in r.stderr
