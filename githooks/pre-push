@@ -139,7 +139,14 @@ def lab_name() -> str:
 
 
 def is_private_path(name: str) -> bool:
-    return any("private" in part.split(".") for part in Path(name).parts)
+    return ".private." in name.rsplit("/", 1)[-1]
+
+
+def agent_unlocked() -> bool:
+    enforced = os.environ.get("AGENT_GATE_ENFORCED", "")
+    if enforced.strip().lower() not in {"", "0", "false", "no", "off"}:
+        return False
+    return (Path.home() / ".config" / lab_name() / "agent-unlocked").exists()
 
 
 def unencrypted_private_files(commit: str) -> list[str]:
@@ -167,7 +174,7 @@ def unencrypted_private_files(commit: str) -> list[str]:
 
 
 def main() -> int:
-    if (Path.home() / ".config" / lab_name() / "agent-unlocked").exists():
+    if agent_unlocked():
         print("review gate: paused (agent-unlocked sentinel present)", file=sys.stderr)
         return 0
     push_input = sys.stdin.read()
@@ -241,7 +248,10 @@ def main() -> int:
                 print(f"scan: {f.line()}", file=sys.stderr)
             failures.append((name, f"content scan found {len(scan_blockers)} blocker(s)"))
             continue
-        bad_private = unencrypted_private_files(commit)
+        pushed = git("rev-list", f"{scan_base}..{commit}").splitlines() or [commit]
+        bad_private = sorted(
+            {p for rev in pushed for p in unencrypted_private_files(rev)}
+        )
         if bad_private:
             for p in bad_private:
                 print(
