@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -144,7 +145,7 @@ def lab_name() -> str:
 
 
 def is_private_path(name: str) -> bool:
-    return ".private" in name.rsplit("/", 1)[-1]
+    return bool(re.search(r"\.private(?:\.|/|$)", name))
 
 
 def agent_unlocked() -> bool:
@@ -180,6 +181,8 @@ def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
         if not sha.strip(b"0"):
             continue
         name = name_b.decode("utf-8", "surrogateescape")
+        if len(name) > 1 and name.startswith('"') and name.endswith('"'):
+            name = name[1:-1]
         if not is_private_path(name):
             continue
         if sha not in checked:
