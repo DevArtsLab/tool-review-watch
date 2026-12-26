@@ -401,3 +401,54 @@ class TestHookScan:
         self.arm(repo)
         r = self.run_hook(repo, self.push_line(repo, remote_sha=leak_sha))
         assert r.returncode == 0, r.stderr
+
+    def test_agent_unlocked_skips_gate(self, repo, tmp_path):
+        home = tmp_path / "home"
+        (home / ".config" / repo.name / "agent-unlocked").mkdir(parents=True)
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
+        env = {**os.environ, "HOME": str(home)}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 0
+        assert "agent-unlocked" in r.stderr
+
+    def test_agent_gate_enforced_ignores_sentinel(self, repo, tmp_path):
+        home = tmp_path / "home"
+        (home / ".config" / repo.name / "agent-unlocked").mkdir(parents=True)
+        commit(repo, "leak.txt", f"{TOKEN_LINE}\n", "leak")
+        env = {**os.environ, "HOME": str(home), "AGENT_GATE_ENFORCED": "1"}
+        r = self.run_hook(repo, self.push_line(repo), env=env)
+        assert r.returncode == 1
+        assert "content scan" in r.stderr
+
+    def test_unencrypted_private_file_blocks(self, repo):
+        commit(repo, "secrets.private", "plain\n", "private")
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "*.private* file is not git-crypt encrypted" in r.stderr
+
+    def test_unencrypted_private_file_mid_name_blocks(self, repo):
+        (repo / "dir").mkdir()
+        commit(repo, "dir/api.private.json", "plain\n", "private")
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "dir/api.private.json" in r.stderr
+
+    def test_encrypted_private_file_passes(self, repo):
+        (repo / "keys.private.txt").write_bytes(b"\x00GITCRYPT\x00ciphertext")
+        git(repo, "add", "keys.private.txt")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "enc",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 0, r.stderr
+
+    def test_private_file_already_on_remote_not_flagged(self, repo):
+        priv_sha = commit(repo, "a.private.txt", "plain\n", "priv")
+        commit(repo, "ok.txt", "fine\n", "ok")
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo, remote_sha=priv_sha))
+        assert r.returncode == 0, r.stderr
