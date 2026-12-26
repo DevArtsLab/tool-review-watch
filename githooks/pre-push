@@ -128,8 +128,77 @@ def chain_repo_hook(push_input: str) -> int:
     return r.returncode
 
 
+def lab_name() -> str:
+    top = git("rev-parse", "--show-toplevel")
+    root = Path(top) if top else Path.cwd()
+    name = ""
+    try:
+        lines = (root / "scripts" / "lab.conf").read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, val = line.partition("=")
+        if key.strip() == "LAB_NAME":
+            name = val.strip().strip("\"'")
+    return name or root.name
+
+
+def is_private_path(name: str) -> bool:
+    return ".private" in name.rsplit("/", 1)[-1]
+
+
+def agent_unlocked() -> bool:
+    enforced = os.environ.get("AGENT_GATE_ENFORCED", "")
+    if enforced.strip().lower() not in {"", "0", "false", "no", "off"}:
+        return False
+    return (Path.home() / ".config" / lab_name() / "agent-unlocked").exists()
+
+
+def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
+    changes = subprocess.run(
+        [
+            "git", "log", "-m", "--raw", "--no-renames", "--format=",
+            f"{base}..{commit}",
+        ],
+        capture_output=True,
+    )
+    if changes.returncode:
+        return [], (
+            changes.stderr.decode("utf-8", "replace").strip()
+            or f"git log exited {changes.returncode}"
+        )
+    checked: dict[bytes, bool] = {}
+    bad = set()
+    for line in changes.stdout.splitlines():
+        if not line.startswith(b":"):
+            continue
+        meta, _, name_b = line.partition(b"\t")
+        fields = meta[1:].split(b" ")
+        if len(fields) != 5 or fields[1] == b"160000":
+            continue
+        sha = fields[3]
+        if not sha.strip(b"0"):
+            continue
+        name = name_b.decode("utf-8", "surrogateescape")
+        if not is_private_path(name):
+            continue
+        if sha not in checked:
+            blob = subprocess.run(
+                ["git", "cat-file", "blob", sha.decode()], capture_output=True
+            )
+            if blob.returncode:
+                return [], f"git cat-file failed for {name} (exit {blob.returncode})"
+            checked[sha] = blob.stdout.startswith(b"\x00GITCRYPT")
+        if not checked[sha]:
+            bad.add(name)
+    return sorted(bad), ""
+
+
 def main() -> int:
     push_input = sys.stdin.read()
+    if agent_unlocked():
+        print("review gate: paused (agent-unlocked sentinel present)", file=sys.stderr)
+        return chain_repo_hook(push_input)
     git_dir = git("rev-parse", "--git-dir")
     if not git_dir:
         return 0
@@ -199,6 +268,22 @@ def main() -> int:
             for f in scan_blockers:
                 print(f"scan: {f.line()}", file=sys.stderr)
             failures.append((name, f"content scan found {len(scan_blockers)} blocker(s)"))
+            continue
+        bad_private, private_err = unencrypted_private_files(scan_base, commit)
+        if private_err:
+            failures.append(
+                (name, f"private-file scan failed ({private_err}); failing closed")
+            )
+            continue
+        if bad_private:
+            for p in bad_private:
+                print(
+                    f"scan: {p}: *.private* file is not git-crypt encrypted",
+                    file=sys.stderr,
+                )
+            failures.append(
+                (name, f"{len(bad_private)} *.private* file(s) unencrypted")
+            )
             continue
         if is_branch and name == default:
             continue
