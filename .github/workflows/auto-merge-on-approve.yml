@@ -161,7 +161,12 @@ jobs:
             esac
 
             if [ "$approval_required" = false ] && [ "$EVENT_NAME" != "pull_request_review" ]; then
-              approved_sha="$current_sha"
+              approved_sha=$(printf '%s' "$trigger_prs" | jq -r --argjson pr "$pr" \
+                '[.[] | select(.number == $pr) | .head.sha] | last // empty')
+              if [ -z "$approved_sha" ]; then
+                echo "PR #$pr: trigger event carried no head sha; holding"
+                continue
+              fi
             elif [ "$EVENT_NAME" != "pull_request_review" ]; then
               reviews=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate | jq -s add)
               approved_sha=$(printf '%s' "$reviews" | jq -r --argjson approvers "$APPROVERS" \
