@@ -435,6 +435,15 @@ class TestHookScan:
         assert r.returncode == 1
         assert "dir/api.private.json" in r.stderr
 
+    def test_unencrypted_private_file_quoted_path_blocks(self, repo):
+        git(repo, "config", "core.quotepath", "true")
+        (repo / "dïr").mkdir()
+        commit(repo, "dïr/x.private", "plain\n", "private")
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "*.private* file is not git-crypt encrypted" in r.stderr
+
     def test_encrypted_private_file_passes(self, repo):
         (repo / "keys.private.txt").write_bytes(b"\x00GITCRYPT\x00ciphertext")
         git(repo, "add", "keys.private.txt")

@@ -181,6 +181,8 @@ def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
         if not sha.strip(b"0"):
             continue
         name = name_b.decode("utf-8", "surrogateescape")
+        if len(name) > 1 and name.startswith('"') and name.endswith('"'):
+            name = name[1:-1]
         if not is_private_path(name):
             continue
         if sha not in checked:
