@@ -768,7 +768,7 @@ def test_sweep_keeps_branch_with_post_merge_commits(tmp_path):
     assert not sweep_merged_branch(tmp_path, "feat", merged_head)
 
 
-def test_sweep_never_deletes_current_branch(tmp_path):
+def test_sweep_current_merged_branch_switches_to_default(tmp_path):
     from review_watch.watcher import sweep_merged_branch
 
     git = _init_repo(tmp_path)
@@ -776,6 +776,24 @@ def test_sweep_never_deletes_current_branch(tmp_path):
     tip = subprocess.run(
         ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
     ).stdout.strip()
+    assert sweep_merged_branch(tmp_path, "feat", tip)
+    head = subprocess.run(
+        ["git", "-C", str(tmp_path), "symbolic-ref", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == "main"
+
+
+def test_sweep_keeps_current_branch_when_tree_dirty(tmp_path):
+    from review_watch.watcher import sweep_merged_branch
+
+    git = _init_repo(tmp_path)
+    git("checkout", "-b", "feat")
+    tip = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "feat"], capture_output=True, text=True
+    ).stdout.strip()
+    (tmp_path / "dirty").write_text("x")
     assert not sweep_merged_branch(tmp_path, "feat", tip)
 
 
