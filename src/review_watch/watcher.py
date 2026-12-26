@@ -411,14 +411,26 @@ def sweep_merged_branch(cwd: Path, branch: str, merged_head: str) -> bool:
         return False
     if branch in _DEFAULT_BRANCHES:
         return False
-    if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD").strip():
-        return False
     tip = _git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
     if not tip:
         return False
     if tip != merged_head and not _only_auto_sync_merges(cwd, tip, merged_head):
         return False
     _git(cwd, "fetch", "--prune", "--quiet", timeout=120)
+    if branch == _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD").strip():
+        default = next(
+            (
+                b
+                for b in _DEFAULT_BRANCHES
+                if _git_ok(cwd, "rev-parse", "--verify", f"refs/heads/{b}")
+            ),
+            "",
+        )
+        if not default or _git(cwd, "status", "--porcelain").strip():
+            return False
+        if not _git_ok(cwd, "switch", default):
+            return False
+        _git(cwd, "merge", "--ff-only", f"origin/{default}", timeout=120)
     return bool(_git(cwd, "branch", "-D", branch))
 
 
