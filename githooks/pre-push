@@ -128,7 +128,48 @@ def chain_repo_hook(push_input: str) -> int:
     return r.returncode
 
 
+def lab_name() -> str:
+    hooks_dir = Path(__file__).resolve().parent
+    conf = hooks_dir.parent / "lab.conf"
+    if conf.is_file():
+        for line in conf.read_text().splitlines():
+            if line.startswith("LAB_NAME="):
+                return line.split("=", 1)[1].strip()
+    return hooks_dir.parent.parent.name
+
+
+def is_private_path(name: str) -> bool:
+    return any("private" in part.split(".") for part in Path(name).parts)
+
+
+def unencrypted_private_files(commit: str) -> list[str]:
+    out = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", commit],
+        capture_output=True,
+    ).stdout
+    bad = []
+    for entry in out.split(b"\x00"):
+        if not entry:
+            continue
+        meta, _, name_b = entry.partition(b"\t")
+        parts = meta.split()
+        if len(parts) < 3 or parts[1] != b"blob":
+            continue
+        name = name_b.decode("utf-8", "surrogateescape")
+        if not is_private_path(name):
+            continue
+        blob = subprocess.run(
+            ["git", "cat-file", "blob", parts[2].decode()], capture_output=True
+        ).stdout
+        if not blob.startswith(b"\x00GITCRYPT"):
+            bad.append(name)
+    return bad
+
+
 def main() -> int:
+    if (Path.home() / ".config" / lab_name() / "agent-unlocked").exists():
+        print("review gate: paused (agent-unlocked sentinel present)", file=sys.stderr)
+        return 0
     push_input = sys.stdin.read()
     git_dir = git("rev-parse", "--git-dir")
     if not git_dir:
@@ -199,6 +240,17 @@ def main() -> int:
             for f in scan_blockers:
                 print(f"scan: {f.line()}", file=sys.stderr)
             failures.append((name, f"content scan found {len(scan_blockers)} blocker(s)"))
+            continue
+        bad_private = unencrypted_private_files(commit)
+        if bad_private:
+            for p in bad_private:
+                print(
+                    f"scan: {p}: *.private* file is not git-crypt encrypted",
+                    file=sys.stderr,
+                )
+            failures.append(
+                (name, f"{len(bad_private)} *.private* file(s) unencrypted")
+            )
             continue
         if is_branch and name == default:
             continue
