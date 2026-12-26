@@ -182,10 +182,10 @@ def unencrypted_private_files(commit: str) -> tuple[list[str], str]:
 
 
 def main() -> int:
+    push_input = sys.stdin.read()
     if agent_unlocked():
         print("review gate: paused (agent-unlocked sentinel present)", file=sys.stderr)
-        return 0
-    push_input = sys.stdin.read()
+        return chain_repo_hook(push_input)
     git_dir = git("rev-parse", "--git-dir")
     if not git_dir:
         return 0
