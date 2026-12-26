@@ -151,29 +151,41 @@ def agent_unlocked() -> bool:
 
 
 def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
-    r = subprocess.run(
-        ["git", "diff", "--name-only", "-z", "--diff-filter=d", base, commit],
+    revs = subprocess.run(
+        ["git", "rev-list", "--objects", f"{base}..{commit}"],
         capture_output=True,
     )
-    if r.returncode:
+    if revs.returncode:
         return [], (
-            r.stderr.decode("utf-8", "replace").strip()
-            or f"git diff exited {r.returncode}"
+            revs.stderr.decode("utf-8", "replace").strip()
+            or f"git rev-list exited {revs.returncode}"
         )
-    bad = []
-    for name_b in r.stdout.split(b"\x00"):
-        if not name_b:
+    types = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype) %(rest)"],
+        input=revs.stdout,
+        capture_output=True,
+    )
+    if types.returncode:
+        return [], (
+            types.stderr.decode("utf-8", "replace").strip()
+            or f"git cat-file exited {types.returncode}"
+        )
+    bad = set()
+    for line in types.stdout.splitlines():
+        sha, _, rest = line.partition(b" ")
+        objtype, _, name_b = rest.partition(b" ")
+        if objtype != b"blob":
             continue
         name = name_b.decode("utf-8", "surrogateescape")
         if not is_private_path(name):
             continue
         blob = subprocess.run(
-            ["git", "cat-file", "blob", f"{commit}:{name}"], capture_output=True
+            ["git", "cat-file", "blob", sha.decode()], capture_output=True
         )
         if blob.returncode:
             return [], f"git cat-file failed for {name} (exit {blob.returncode})"
         if not blob.stdout.startswith(b"\x00GITCRYPT"):
-            bad.append(name)
+            bad.add(name)
     return sorted(bad), ""
 
 

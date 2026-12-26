@@ -452,3 +452,28 @@ class TestHookScan:
         self.arm(repo)
         r = self.run_hook(repo, self.push_line(repo, remote_sha=priv_sha))
         assert r.returncode == 0, r.stderr
+
+    def test_private_file_deleted_mid_range_still_blocks(self, repo):
+        commit(repo, "tmp.private", "plain\n", "add priv")
+        git(repo, "rm", "tmp.private")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "rm priv",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "tmp.private" in r.stderr
+
+    def test_private_file_encrypted_mid_range_still_blocks(self, repo):
+        commit(repo, "late.private", "plain\n", "plain priv")
+        (repo / "late.private").write_bytes(b"\x00GITCRYPT\x00cipher")
+        git(repo, "add", "late.private")
+        git(
+            repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+            "commit", "-m", "encrypt",
+        )
+        self.arm(repo)
+        r = self.run_hook(repo, self.push_line(repo))
+        assert r.returncode == 1
+        assert "late.private" in r.stderr
