@@ -256,7 +256,13 @@ def main() -> int:
                 print(f"scan: {f.line()}", file=sys.stderr)
             failures.append((name, f"content scan found {len(scan_blockers)} blocker(s)"))
             continue
-        pushed = git("rev-list", f"{scan_base}..{commit}").splitlines() or [commit]
+        pushed_out, pushed_err = git_checked("rev-list", f"{scan_base}..{commit}")
+        if pushed_err:
+            failures.append(
+                (name, f"private-file scan failed ({pushed_err}); failing closed")
+            )
+            continue
+        pushed = pushed_out.splitlines() or [commit]
         bad_private: set[str] = set()
         private_err = ""
         for rev in pushed:
