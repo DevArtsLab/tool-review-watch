@@ -158,7 +158,7 @@ def agent_unlocked() -> bool:
 def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
     changes = subprocess.run(
         [
-            "git", "log", "-m", "--raw", "--no-renames", "--format=",
+            "git", "log", "-m", "--raw", "--no-renames", "--format=", "-z",
             f"{base}..{commit}",
         ],
         capture_output=True,
@@ -170,19 +170,18 @@ def unencrypted_private_files(base: str, commit: str) -> tuple[list[str], str]:
         )
     checked: dict[bytes, bool] = {}
     bad = set()
-    for line in changes.stdout.splitlines():
-        if not line.startswith(b":"):
+    records = changes.stdout.split(b"\0")
+    for idx, meta in enumerate(records):
+        meta = meta.lstrip(b"\n")
+        if not meta.startswith(b":") or idx + 1 >= len(records):
             continue
-        meta, _, name_b = line.partition(b"\t")
         fields = meta[1:].split(b" ")
         if len(fields) != 5 or fields[1] == b"160000":
             continue
         sha = fields[3]
         if not sha.strip(b"0"):
             continue
-        name = name_b.decode("utf-8", "surrogateescape")
-        if len(name) > 1 and name.startswith('"') and name.endswith('"'):
-            name = name[1:-1]
+        name = records[idx + 1].decode("utf-8", "surrogateescape")
         if not is_private_path(name):
             continue
         if sha not in checked:
