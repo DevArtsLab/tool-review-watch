@@ -67,6 +67,7 @@ ENV_ALLOWED = re.compile(r"^\.env\.(example|sample|template|tpl|dist)$")
 
 ABS_PATH_RE = re.compile("/" + r"(?:Users|home)/[^/\s]+/")
 HOME_PROJECTS_RE = re.compile(r"\$HOME/" + "projects/")
+PRIVATE_PATH_RE = re.compile(r"\.private(?:\.|/|$)")
 
 DIFF_GIT_RE = re.compile(r'^diff --git ("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$')
 
@@ -245,6 +246,8 @@ def scan_diff(diff_text: str, config: dict | None = None) -> list[Finding]:
             )
 
     for path, text in additions:
+        if PRIVATE_PATH_RE.search(path):
+            continue
         for rx in SECRET_RES:
             m = rx.search(text)
             if m:

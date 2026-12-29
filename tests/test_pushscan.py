@@ -126,6 +126,13 @@ class TestIdentifiers:
         findings = scan_diff(diff, {"warn_patterns": ["acme"], "public": False})
         assert any(f.severity == "warning" and f.kind == "identifier" for f in findings)
 
+    def test_private_marked_files_skip_content_scan(self):
+        diff = make_diff("tool.private", ["see " + MAC_USER_PATH])
+        diff += make_diff("dir/tool.private.sh", [TOKEN_LINE])
+        diff += make_diff("ok.md", ["see " + MAC_USER_PATH])
+        findings = scan_diff(diff)
+        assert [f.file for f in findings] == ["ok.md"]
+
 
 class TestDiffParser:
     def test_combined_cc_hunk_scans_additions(self):
