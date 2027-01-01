@@ -79,8 +79,13 @@ else to the defaults below.
 | `REVIEW_WATCH_LESSONS_BRANCH`  | `devin/review-lessons` | Rolling lessons publication branch                                                                          |
 
 A repo without a local checkout is cloned into the root automatically
-(disable with `REVIEW_WATCH_AUTO_CLONE=0`). Dispatched reviews are deduped
-in `data/state.json`; each bridge's Devin session id is cached there too.
+(disable with `REVIEW_WATCH_AUTO_CLONE=0`). Per-repo checkout policy in
+`registry/orgs/<org>/registry.json` overrides this: `checkout: "none"` is
+never cloned, `checkout: "external"` resolves or clones at the entry's
+`repo` path under the projects dir (`"projects_root"` in the store
+`config/workspace.json`, else the workspace's parent). Dispatched
+reviews are deduped in `data/state.json`; each bridge's Devin session id is
+cached there too.
 
 ## Lessons publication
 
