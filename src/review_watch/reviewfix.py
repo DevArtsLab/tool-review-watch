@@ -745,7 +745,7 @@ def run_gate(
     if verdict != "clean":
         log.error(
             "review did not converge in %d rounds; %d findings remain in %s",
-            max_rounds,
+            total_rounds,
             len(findings),
             run_dir,
         )
