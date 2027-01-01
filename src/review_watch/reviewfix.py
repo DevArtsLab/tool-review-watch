@@ -448,6 +448,46 @@ End your reply with exactly one fenced json block, no text after it:
 ```"""
 
 
+def escalation_prompt(state: GitState, run_dir: Path, findings: list[dict], rounds: int) -> str:
+    listing = json.dumps(findings, indent=2)
+    return f"""\
+A review-fix loop ran {rounds} rounds on branch {state.branch} and did not
+converge; {len(findings)} finding(s) remain.
+
+You get the context earlier fix sessions lacked: the run directory
+{run_dir} holds every review reply (round-*-review.md) and fix reply
+(round-*-fix.md). Read all of them first. A repeated finding means earlier
+fixes were wrong or the finding is a false positive; do not repeat the same
+edit a third time.
+
+Your job, in order:
+- verify each remaining finding against the current code; earlier rounds may
+  already have fixed it
+- fix whatever is real and run the repo's verification before committing
+- when a finding is a false positive, or the review keeps flagging a class the
+  repo's conventions endorse, fix the reviewer instead: update AGENTS.md rules,
+  the relevant skill, or the review conventions so this class is not flagged
+  again, and say what you changed in the summary
+
+Rules:
+- additive commits only: never amend, rebase, reset, or push
+- stage only files you changed yourself, by explicit path
+- uncommitted or untracked files that predate your work belong to the user
+- keep changes minimal and scoped to the findings; no drive-by refactors
+
+Remaining findings:
+```json
+{listing}
+```
+
+Include a "convention_changes" string listing any reviewer-context edits you made.
+
+End your reply with exactly one fenced json block, no text after it:
+```json
+{{"fixed": <count>, "skipped": <count>, "committed": true, "convention_changes": "<edits or none>"}}
+```"""
+
+
 def _unhide_once(db: Path, session_id: str) -> bool | None:
     with closing(sqlite3.connect(db, timeout=2)) as con:
         columns = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
@@ -568,6 +608,7 @@ def run_gate(
     dry_run: bool = False,
     bridge_factory=None,
     model: str | None = None,
+    escalate: bool = True,
 ) -> int:
     state = inspect_repo(repo)
     refresh_hook_artifact(state.repo)
@@ -624,10 +665,14 @@ def run_gate(
         threading.Thread(target=_unhide_background, args=(sid,), daemon=True).start()
         return bridge
 
+    # One bonus round after max_rounds: a context-rich session fixes with the
+    # whole run transcript, then the reviewer re-checks once.
+    total_rounds = max_rounds + (1 if escalate else 0)
+
     try:
-        for round_no in range(1, max_rounds + 1):
+        for round_no in range(1, total_rounds + 1):
             rounds = round_no
-            log.info("round %d/%d: reviewing", round_no, max_rounds)
+            log.info("round %d/%d: reviewing", round_no, total_rounds)
             if reviewer is None or not getattr(reviewer, "alive", True):
                 if reviewer is not None:
                     reviewer.close()
@@ -648,11 +693,12 @@ def run_gate(
             if verdict == "clean":
                 break
             log.info("round %d: %d findings", round_no, len(findings))
-            if round_no == max_rounds:
+            if round_no == total_rounds:
                 break
 
-            log.info("round %d: fixing", round_no)
-            if fixer is None or not getattr(fixer, "alive", True):
+            escalating = escalate and round_no == max_rounds
+            log.info("round %d: fixing%s", round_no, " (escalation)" if escalating else "")
+            if fixer is None or not getattr(fixer, "alive", True) or escalating:
                 if fixer is not None:
                     fixer.close()
                 try:
@@ -660,10 +706,19 @@ def run_gate(
                 except AcpError as e:
                     raise GateError(f"fix session failed to start: {e}") from None
             try:
-                fix_reply = fixer.prompt(fix_prompt(findings, round_no), timeout=2400)
+                if escalating:
+                    fix_reply = fixer.prompt(
+                        escalation_prompt(state, run_dir, findings, round_no),
+                        timeout=2400,
+                    )
+                else:
+                    fix_reply = fixer.prompt(
+                        fix_prompt(findings, round_no), timeout=2400
+                    )
             except AcpError as e:
                 raise GateError(f"fix session failed: {e}") from None
-            (run_dir / f"round-{round_no}-fix.md").write_text(fix_reply)
+            label = "escalation" if escalating else f"round-{round_no}"
+            (run_dir / f"{label}-fix.md").write_text(fix_reply)
 
             state = inspect_repo(state.repo)
             state.synced = was_synced
@@ -690,7 +745,7 @@ def run_gate(
     if verdict != "clean":
         log.error(
             "review did not converge in %d rounds; %d findings remain in %s",
-            max_rounds,
+            total_rounds,
             len(findings),
             run_dir,
         )

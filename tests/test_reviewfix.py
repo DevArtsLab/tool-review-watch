@@ -339,7 +339,34 @@ class TestRunGate:
     def test_escalates_at_cap(self, repo):
         made = []
         replies = [FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS]
-        rc = run_gate(repo, max_rounds=3, bridge_factory=fake_factory(replies, made))
+        rc = run_gate(
+            repo,
+            max_rounds=3,
+            bridge_factory=fake_factory(replies, made),
+            escalate=False,
+        )
+        assert rc == 1
+        assert read_attestation(inspect_repo(repo).git_dir) is None
+
+    def test_escalation_round_converges(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS, FIXED, CLEAN]
+        rc = run_gate(
+            repo,
+            max_rounds=3,
+            bridge_factory=fake_factory(replies, made),
+        )
+        assert rc == 0
+        assert read_attestation(inspect_repo(repo).git_dir) is not None
+
+    def test_escalation_still_fails_when_review_finds_more(self, repo):
+        made = []
+        replies = [FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS]
+        rc = run_gate(
+            repo,
+            max_rounds=3,
+            bridge_factory=fake_factory(replies, made),
+        )
         assert rc == 1
         assert read_attestation(inspect_repo(repo).git_dir) is None
 
@@ -383,7 +410,12 @@ class TestRunGate:
     def test_sessions_json_written_when_not_clean(self, repo):
         made = []
         replies = [FINDINGS, FIXED, FINDINGS, FIXED, FINDINGS]
-        rc = run_gate(repo, max_rounds=3, bridge_factory=fake_factory(replies, made))
+        rc = run_gate(
+            repo,
+            max_rounds=3,
+            bridge_factory=fake_factory(replies, made),
+            escalate=False,
+        )
         assert rc == 1
         runs = list((inspect_repo(repo).git_dir / "review-fix" / "runs").iterdir())
         assert len(runs) == 1
@@ -409,6 +441,7 @@ class TestRunGate:
             repo,
             max_rounds=2,
             bridge_factory=fake_factory(replies, made, die_agent_types=("review",)),
+            escalate=False,
         )
         assert rc == 1
         runs = list((inspect_repo(repo).git_dir / "review-fix" / "runs").iterdir())

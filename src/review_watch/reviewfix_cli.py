@@ -24,6 +24,11 @@ def main() -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="inspect and report only")
     parser.add_argument(
+        "--no-escalate",
+        action="store_true",
+        help="disable the context-rich escalation round after --max-rounds",
+    )
+    parser.add_argument(
         "--model",
         default=os.getenv("REVIEW_FIX_MODEL") or os.getenv("DEVIN_MODEL"),
         help="model for review and fix sessions (env: REVIEW_FIX_MODEL or DEVIN_MODEL)",
@@ -41,6 +46,7 @@ def main() -> int:
             max_rounds=args.max_rounds,
             dry_run=args.dry_run,
             model=args.model,
+            escalate=not args.no_escalate,
         )
     except GateError as e:
         print(f"review-fix: {e}", file=sys.stderr)
