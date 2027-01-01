@@ -32,9 +32,8 @@ def _data_dir() -> Path:
     # Installed package dirs are disposable; dedupe state must outlive reinstalls.
     if p := os.getenv("REVIEW_WATCH_DATA_DIR"):
         return Path(p).expanduser().resolve()
-    local = REPO_ROOT / "data"
-    if local.is_dir():
-        return local
+    if (REPO_ROOT / "pyproject.toml").exists():
+        return REPO_ROOT / "data"
     base = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     return base / "review-watch"
 
@@ -118,11 +117,20 @@ def main() -> int:
     )
     org = os.getenv("REVIEW_WATCH_ORG") or _identity_org()
     if not org:
-        logging.getLogger("review-watch").error(
-            "REVIEW_WATCH_ORG not set and no workspace found: checked "
-            "REVIEW_WATCH_WORKSPACE, package dir, and cwd parents for "
-            ".workspace.json (identity manifest github.org)"
-        )
+        log = logging.getLogger("review-watch")
+        ws = _workspace_root()
+        if ws is None:
+            log.error(
+                "REVIEW_WATCH_ORG not set and no workspace found: checked "
+                "REVIEW_WATCH_WORKSPACE, package dir, and cwd parents for "
+                ".workspace.json"
+            )
+        else:
+            log.error(
+                "REVIEW_WATCH_ORG not set and no identity manifest under %s "
+                "provided github.org",
+                ws,
+            )
         return 1
     default_root = _workspace_root() or Path(__file__).resolve().parents[3]
     repos_root = Path(os.getenv("REVIEW_WATCH_REPOS_ROOT", str(default_root)))
