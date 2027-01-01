@@ -133,5 +133,64 @@ def test_identity_org_empty_without_workspace(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setattr(main, "REPO_ROOT", repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("REVIEW_WATCH_WORKSPACE", raising=False)
 
     assert main._identity_org() == ""
+
+
+def test_workspace_env_var_wins(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".workspace.json").write_text("{}")
+    monkeypatch.setenv("REVIEW_WATCH_WORKSPACE", str(workspace))
+
+    assert main._workspace_root() == workspace.resolve()
+
+
+def test_data_dir_prefers_checkout(tmp_path, monkeypatch):
+    repo = tmp_path / "tool-review-watch"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("")
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+    monkeypatch.delenv("REVIEW_WATCH_DATA_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+
+    assert main._data_dir() == repo / "data"
+
+
+def test_data_dir_falls_back_to_xdg(tmp_path, monkeypatch):
+    outside = tmp_path / "installed" / "pkg"
+    outside.mkdir(parents=True)
+    monkeypatch.setattr(main, "REPO_ROOT", outside)
+    monkeypatch.delenv("REVIEW_WATCH_DATA_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+
+    assert main._data_dir() == tmp_path / "xdg" / "review-watch"
+
+
+def test_data_dir_env_var_wins(tmp_path, monkeypatch):
+    target = tmp_path / "state"
+    target.mkdir()
+    monkeypatch.setenv("REVIEW_WATCH_DATA_DIR", str(target))
+
+    assert main._data_dir() == target.resolve()
+
+
+def test_identity_org_via_cwd_when_package_outside_workspace(
+    tmp_path, monkeypatch
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".workspace.json").write_text("{}")
+    identity = workspace / "config" / "identity"
+    identity.mkdir(parents=True)
+    (identity / "devartslab.json").write_text('{"github": {"org": "DevArtsLab"}}')
+    outside = tmp_path / "installed" / "pkg"
+    outside.mkdir(parents=True)
+    repo = workspace / "some-repo" / "subdir"
+    repo.mkdir(parents=True)
+    monkeypatch.setattr(main, "REPO_ROOT", outside)
+    monkeypatch.chdir(repo)
+
+    assert main._identity_org() == "DevArtsLab"
