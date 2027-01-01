@@ -123,7 +123,20 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
         pageInfo { hasNextPage endCursor }
       }
       commits(last: 1) {
-        nodes { commit { statusCheckRollup { state } } }
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

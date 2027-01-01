@@ -32,6 +32,8 @@ def _build_hook() -> Path:
 
 
 HOOK = _build_hook()
+DUMMY_GHP = "ghp_" + "abcdefghijklmnopqrstuvwxyz"
+DUMMY_SECRET_CONTENT = 'token = "' + DUMMY_GHP + '"\n'
 
 
 def git(repo: Path, *args: str) -> str:
@@ -683,7 +685,7 @@ class TestVerdictValidation:
 
 class TestHistoryScan:
     def test_commit_then_delete_secret_blocks_wrapper(self, repo):
-        commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "add leak")
+        commit(repo, "leak.txt", DUMMY_SECRET_CONTENT, "add leak")
         (repo / "leak.txt").unlink()
         git(repo, "rm", "-q", "leak.txt")
         git(
@@ -694,7 +696,7 @@ class TestHistoryScan:
             run_gate(repo, bridge_factory=lambda *a, **k: None)
 
     def test_commit_then_delete_secret_blocks_hook(self, repo):
-        commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "add leak")
+        commit(repo, "leak.txt", DUMMY_SECRET_CONTENT, "add leak")
         (repo / "leak.txt").unlink()
         git(repo, "rm", "-q", "leak.txt")
         git(
@@ -708,7 +710,7 @@ class TestHistoryScan:
         assert "content scan" in r.stderr
 
     def test_default_branch_push_scanned(self, repo):
-        sha_c = commit(repo, "leak.txt", 'token = "ghp_abcdefghijklmnopqrstuvwxyz"\n', "add leak")
+        sha_c = commit(repo, "leak.txt", DUMMY_SECRET_CONTENT, "add leak")
         r = run_hook(repo, f"refs/heads/main {sha_c} refs/heads/main {'0' * 40}\n")
         assert r.returncode == 1
         assert "content scan" in r.stderr
