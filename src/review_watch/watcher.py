@@ -88,8 +88,62 @@ def _is_checkout_of(path: Path, repo: str) -> bool:
     return len(parts) >= 2 and "/".join(parts[-2:]) == repo
 
 
-def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
-    path = repos_root / repo.split("/", 1)[1]
+def _projects_root(repos_root: Path) -> Path:
+    """Projects dir for external checkouts: store workspace.json override or
+    the repos root's parent (workspace sits inside the projects dir)."""
+    wsjson = repos_root / "config" / "workspace.json"
+    try:
+        root = json.load(wsjson.open()).get("projects_root")
+    except (OSError, json.JSONDecodeError):
+        root = None
+    return Path(os.path.expanduser(root)) if root else repos_root.parent
+
+
+_ORG_PROJECTS_CACHE: dict[tuple[str, float], dict] = {}
+
+
+def _org_projects(repos_root: Path, org: str) -> dict:
+    """projects map from registry/orgs/<org>/registry.json; {} when absent."""
+    of = repos_root / "registry" / "orgs" / org.lower() / "registry.json"
+    try:
+        mtime = of.stat().st_mtime
+    except OSError:
+        return {}
+    cached = _ORG_PROJECTS_CACHE.get((str(of), mtime))
+    if cached is not None:
+        return cached
+    try:
+        projects = (json.load(of.open()).get("projects") or {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+    _ORG_PROJECTS_CACHE[(str(of), mtime)] = projects
+    return projects
+
+
+def _clone_path(
+    repo: str, repos_root: Path, auto_clone: bool, policy: dict | None = None
+) -> Path | None:
+    name = repo.split("/", 1)[1]
+    policy = policy or {}
+    checkout = policy.get("checkout")
+    if checkout == "none":
+        log.info("skipping %s: registry checkout=none", repo)
+        return None
+    if checkout == "external" and policy.get("repo"):
+        ext = _projects_root(repos_root) / policy["repo"]
+        if ext.is_dir():
+            return ext
+        if not auto_clone:
+            return None
+        log.info("cloning %s -> %s", repo, ext)
+        ext.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            gh.clone_repo(repo, str(ext))
+        except subprocess.CalledProcessError as e:
+            log.error("clone failed for %s: %s", repo, e)
+            return None
+        return ext
+    path = repos_root / name
     if path.is_dir():
         return path
     if _is_checkout_of(repos_root, repo):
@@ -751,6 +805,11 @@ class Watcher:
             else None
         )
 
+    def _project_policy(self, repo: str) -> dict:
+        return _org_projects(self.repos_root, self.org).get(
+            repo.split("/", 1)[1], {}
+        )
+
     def _rate_limit_active(self) -> bool:
         if time.monotonic() < self._rate_limited_until:
             return True
@@ -834,7 +893,9 @@ class Watcher:
                 continue
             if self._rate_limit_active():
                 continue
-            source = _clone_path(repo, self.repos_root, self.auto_clone)
+            source = _clone_path(
+                repo, self.repos_root, self.auto_clone, self._project_policy(repo)
+            )
             if not source:
                 log.warning("no local checkout for %s, skipping %s", repo, key)
                 continue
@@ -914,7 +975,9 @@ class Watcher:
                 continue
             if self._rate_limit_active():
                 continue
-            source = _clone_path(repo, self.repos_root, self.auto_clone)
+            source = _clone_path(
+                repo, self.repos_root, self.auto_clone, self._project_policy(repo)
+            )
             if not source:
                 log.warning("merge queue has no local checkout for %s", repo)
                 continue

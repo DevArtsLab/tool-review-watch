@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 
@@ -291,7 +292,9 @@ def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
         "_queue_order",
         lambda source, prs: sorted(prs, key=lambda p: p.get("number") or 0),
     )
-    monkeypatch.setattr(watcher, "_clone_path", lambda repo, root, auto: tmp_path)
+    monkeypatch.setattr(
+        watcher, "_clone_path", lambda repo, root, auto, policy=None: tmp_path
+    )
     monkeypatch.setattr(
         watcher, "_prepare_pr_worktree", lambda *args: (tmp_path, "base-sha")
     )
@@ -320,6 +323,37 @@ def test_clone_path_returns_repos_root_when_it_is_the_checkout(tmp_path):
 
     assert watcher._clone_path("o/ws", root, auto_clone=False) == root
     assert watcher._clone_path("o/other", root, auto_clone=False) is None
+
+
+def test_clone_path_checkout_none_never_clones(tmp_path):
+    root = tmp_path / "ws"
+    root.mkdir()
+    policy = {"checkout": "none"}
+    assert watcher._clone_path("o/gone", root, auto_clone=True, policy=policy) is None
+    assert not (root / "gone").exists()
+
+
+def test_clone_path_external_uses_existing_dir(tmp_path):
+    root = tmp_path / "ws"
+    root.mkdir()
+    ext = tmp_path / "partners" / "ext-repo"
+    ext.mkdir(parents=True)
+    policy = {"checkout": "external", "repo": "partners/ext-repo"}
+    assert (
+        watcher._clone_path("o/ext-repo", root, auto_clone=False, policy=policy) == ext
+    )
+
+
+def test_org_projects_reads_registry_org_file(tmp_path):
+    root = tmp_path / "ws"
+    of = root / "registry" / "orgs" / "myorg" / "registry.json"
+    of.parent.mkdir(parents=True)
+    of.write_text(
+        json.dumps({"schema": 3, "org": "myorg", "projects": {"a": {"checkout": "none"}}})
+    )
+    watcher._ORG_PROJECTS_CACHE.clear()
+    assert watcher._org_projects(root, "MyOrg") == {"a": {"checkout": "none"}}
+    assert watcher._org_projects(root / "nope", "myorg") == {}
 
 
 def test_prepare_pr_worktree_detaches_outside_user_checkout(tmp_path):
