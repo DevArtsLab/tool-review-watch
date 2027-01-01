@@ -14,15 +14,29 @@ from .state import State
 from .watcher import Watcher
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = REPO_ROOT / "data"
 SLUG = "tool-review-watch"
 
 
 def _workspace_root() -> Path | None:
-    for parent in [REPO_ROOT, *REPO_ROOT.parents]:
-        if (parent / ".workspace.json").exists():
-            return parent
+    # REPO_ROOT covers repo-venv runs; cwd covers installs outside the workspace.
+    if p := os.getenv("REVIEW_WATCH_WORKSPACE"):
+        return Path(p).expanduser().resolve()
+    for base in (REPO_ROOT, Path.cwd()):
+        for parent in [base, *base.parents]:
+            if (parent / ".workspace.json").exists():
+                return parent
     return None
+
+
+def _data_dir() -> Path:
+    # Installed package dirs are disposable; dedupe state must outlive reinstalls.
+    if p := os.getenv("REVIEW_WATCH_DATA_DIR"):
+        return Path(p).expanduser().resolve()
+    local = REPO_ROOT / "data"
+    if local.is_dir():
+        return local
+    base = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / "review-watch"
 
 
 def _config_paths() -> list[Path]:
@@ -36,6 +50,8 @@ def _config_paths() -> list[Path]:
         store = ws / "config" / "projects" / SLUG / "config"
         paths.append(store / "review-watch.env")
         paths.append(ws / "config" / "_shared" / "env" / "models.env")
+    xdg = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"))
+    paths.append(xdg / "review-watch" / "review-watch.env")
     return paths
 
 
@@ -103,7 +119,9 @@ def main() -> int:
     org = os.getenv("REVIEW_WATCH_ORG") or _identity_org()
     if not org:
         logging.getLogger("review-watch").error(
-            "REVIEW_WATCH_ORG not set and no identity manifest github.org found"
+            "REVIEW_WATCH_ORG not set and no workspace found: checked "
+            "REVIEW_WATCH_WORKSPACE, package dir, and cwd parents for "
+            ".workspace.json (identity manifest github.org)"
         )
         return 1
     default_root = _workspace_root() or Path(__file__).resolve().parents[3]
@@ -155,7 +173,7 @@ def main() -> int:
         )
         return 1
 
-    state = State(DATA_DIR / "state.json")
+    state = State(_data_dir() / "state.json")
     state.migrate(legacy_mode)
     refresh_hook_artifact(repos_root)
     model = os.getenv("REVIEW_WATCH_MODEL") or os.getenv("DEVIN_MODEL")
