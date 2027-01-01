@@ -137,7 +137,11 @@ def _clone_path(
             return None
         log.info("cloning %s -> %s", repo, ext)
         ext.parent.mkdir(parents=True, exist_ok=True)
-        gh.clone_repo(repo, str(ext))
+        try:
+            gh.clone_repo(repo, str(ext))
+        except subprocess.CalledProcessError as e:
+            log.error("clone failed for %s: %s", repo, e)
+            return None
         return ext
     path = repos_root / name
     if path.is_dir():
