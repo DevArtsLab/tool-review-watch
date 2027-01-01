@@ -1190,6 +1190,11 @@ def test_queue_needs_agent_states():
         ],
     )
     assert not _queue_needs_agent(cancelled)
+    stale = _queue_detail(
+        check_state="FAILURE",
+        contexts=[{"__typename": "CheckRun", "conclusion": "STALE"}],
+    )
+    assert _queue_needs_agent(stale)
     failed = _queue_detail(
         check_state="FAILURE",
         contexts=[

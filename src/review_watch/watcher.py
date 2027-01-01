@@ -425,13 +425,15 @@ def _queue_actionable_check_failure(detail: dict) -> bool:
     for node in contexts:
         if not node:
             continue
-        if node.get("__typename") == "CheckRun" and node.get("conclusion") in {
-            "ACTION_REQUIRED",
-            "FAILURE",
-            "STARTUP_FAILURE",
-            "TIMED_OUT",
-        }:
-            return True
+        if node.get("__typename") == "CheckRun":
+            conclusion = node.get("conclusion")
+            if conclusion and conclusion not in {
+                "SUCCESS",
+                "NEUTRAL",
+                "SKIPPED",
+                "CANCELLED",
+            }:
+                return True
         if node.get("__typename") == "StatusContext" and node.get("state") in {
             "ERROR",
             "FAILURE",
