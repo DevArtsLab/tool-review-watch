@@ -148,6 +148,17 @@ def test_workspace_env_var_wins(tmp_path, monkeypatch):
     assert main._workspace_root() == workspace.resolve()
 
 
+def test_data_dir_prefers_checkout(tmp_path, monkeypatch):
+    repo = tmp_path / "tool-review-watch"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("")
+    monkeypatch.setattr(main, "REPO_ROOT", repo)
+    monkeypatch.delenv("REVIEW_WATCH_DATA_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+
+    assert main._data_dir() == repo / "data"
+
+
 def test_data_dir_falls_back_to_xdg(tmp_path, monkeypatch):
     outside = tmp_path / "installed" / "pkg"
     outside.mkdir(parents=True)
