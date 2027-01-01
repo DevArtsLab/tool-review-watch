@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +26,16 @@ _TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 _HIDDEN = re.compile(r"```.*?```|`[^`\n]*`|<!--.*?-->", re.S)
 _SAFE_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+_RATE_LIMIT_RESET = re.compile(r"rate limit.*?reset in (\d+) seconds", re.I | re.S)
+
+
+def _rate_limit_cooldown(error: Exception) -> int | None:
+    text = str(error)
+    if "rate limit" not in text.lower():
+        return None
+    match = _RATE_LIMIT_RESET.search(text)
+    seconds = int(match.group(1)) if match else 60
+    return max(15, min(seconds + 5, 3600))
 
 
 def _comment_text(comment: dict) -> str:
@@ -68,10 +79,21 @@ def _unhandled_review(
     return {"comments": comments[:_BATCH]}
 
 
+def _is_checkout_of(path: Path, repo: str) -> bool:
+    """True when `path` is itself a clone of `owner/name` (e.g. the workspace root)."""
+    if not (path / ".git").exists():
+        return False
+    url = _git(path, "remote", "get-url", "origin").strip().removesuffix(".git")
+    parts = [p for p in url.split(":")[-1].split("/") if p]
+    return len(parts) >= 2 and "/".join(parts[-2:]) == repo
+
+
 def _clone_path(repo: str, repos_root: Path, auto_clone: bool) -> Path | None:
     path = repos_root / repo.split("/", 1)[1]
     if path.is_dir():
         return path
+    if _is_checkout_of(repos_root, repo):
+        return repos_root
     if not auto_clone:
         return None
     log.info("cloning %s -> %s", repo, path)
@@ -223,6 +245,20 @@ def _published_head(worktree: Path, branch: str, base: str) -> str | None:
     return None
 
 
+def _published_or_merged(
+    worktree: Path, branch: str, base: str, repo: str, number: int
+) -> str | None:
+    problem = _published_head(worktree, branch, base)
+    if problem != "could not refresh the PR branch after dispatch":
+        return problem
+    try:
+        if gh.pr_state(repo, number) == "MERGED":
+            return None
+    except Exception:
+        pass
+    return problem
+
+
 def _single_line(text: str, limit: int = 200) -> str:
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
@@ -234,6 +270,23 @@ def _lessons_tree_dirty(cwd: Path) -> bool:
         text=True,
     )
     return bool(r.returncode == 0 and r.stdout.strip())
+
+
+def _worktree_dirty(cwd: Path) -> bool:
+    r = subprocess.run(
+        ["git", "-C", str(cwd), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    return bool(r.returncode == 0 and r.stdout.strip())
+
+
+def _pr_tag_present(cwd: Path, repo: str, number: int) -> bool:
+    tag = f"({repo.split('/', 1)[1]}#{number})"
+    lessons = cwd / LESSONS_DIR
+    if not lessons.is_dir():
+        return False
+    return any(tag in p.read_text(errors="replace") for p in lessons.glob("*.md"))
 
 
 def _harvest_instruction(repo: str, number: int, title: str, url: str) -> str:
@@ -249,6 +302,8 @@ def _harvest_instruction(repo: str, number: int, title: str, url: str) -> str:
         "extract only findings that generalize beyond that one bug; write each "
         f"as a positive checkable rule tagged ({repo.split('/', 1)[1]}#{number}); "
         f"append each to the matching {LESSONS_DIR}/*.md domain file in this checkout. "
+        "That path is relative to the checkout root: open the existing domain file and "
+        "append there; never create a same-named markdown file at the checkout root. "
         "Write only inside that lessons directory; do not create or switch branches, "
         "commit, push, or open a pull request. "
         "End your reply with exactly one fenced json block, no text after it:\n"
@@ -352,6 +407,39 @@ def _queue_check_state(detail: dict) -> str:
     return rollup.get("state") or ""
 
 
+def _queue_check_contexts(detail: dict) -> list[dict]:
+    commits = detail.get("commits") or {}
+    nodes = commits.get("nodes") or []
+    if not nodes:
+        return []
+    rollup = (nodes[0].get("commit") or {}).get("statusCheckRollup") or {}
+    return (rollup.get("contexts") or {}).get("nodes") or []
+
+
+def _queue_actionable_check_failure(detail: dict) -> bool:
+    if _queue_check_state(detail) not in {"ERROR", "FAILURE"}:
+        return False
+    contexts = _queue_check_contexts(detail)
+    if not contexts:
+        return True
+    for node in contexts:
+        if not node:
+            continue
+        if node.get("__typename") == "CheckRun" and node.get("conclusion") in {
+            "ACTION_REQUIRED",
+            "FAILURE",
+            "STARTUP_FAILURE",
+            "TIMED_OUT",
+        }:
+            return True
+        if node.get("__typename") == "StatusContext" and node.get("state") in {
+            "ERROR",
+            "FAILURE",
+        }:
+            return True
+    return False
+
+
 def _queue_needs_agent(detail: dict) -> bool:
     if detail.get("state") != "OPEN" or detail.get("isDraft"):
         return False
@@ -365,7 +453,7 @@ def _queue_needs_agent(detail: dict) -> bool:
     merge_state = detail.get("mergeStateStatus") or ""
     if merge_state in {"BEHIND", "CONFLICTING", "DIRTY"}:
         return True
-    return _queue_check_state(detail) in {"ERROR", "FAILURE"}
+    return _queue_actionable_check_failure(detail)
 
 
 def _queue_key(repo: str, number: int, head: str, mode: str) -> str:
@@ -626,6 +714,7 @@ class Watcher:
         sync_every: int = 12,
         publish_lessons: bool = True,
         lessons_branch: str = DEFAULT_BRANCH,
+        max_bridges: int = 4,
     ):
         self.org = org
         self.repos_root = repos_root
@@ -642,8 +731,11 @@ class Watcher:
         self.sync_every = sync_every
         self.publish_lessons = publish_lessons
         self.lessons_branch = lessons_branch
+        self.max_bridges = max(1, max_bridges)
         self._sync_tick = 0
         self._bridges: dict[str, AcpBridge] = {}
+        self._bridge_used: dict[str, float] = {}
+        self._rate_limited_until = 0.0
         self.lessons_publisher = (
             LessonsPublisher(
                 repos_root / lessons_repo,
@@ -657,11 +749,47 @@ class Watcher:
             else None
         )
 
+    def _rate_limit_active(self) -> bool:
+        if time.monotonic() < self._rate_limited_until:
+            return True
+        self._rate_limited_until = 0.0
+        return False
+
+    def _note_rate_limit(self, error: AcpError) -> bool:
+        cooldown = _rate_limit_cooldown(error)
+        if cooldown is None:
+            return False
+        self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + cooldown)
+        log.warning("pausing all Devin dispatches for %ds after a free-model rate limit", cooldown)
+        return True
+
+    def _ensure_bridge_capacity(self) -> None:
+        while len(self._bridges) >= self.max_bridges:
+            key = min(self._bridges, key=lambda k: self._bridge_used.get(k, 0))
+            bridge = self._bridges.pop(key, None)
+            self._bridge_used.pop(key, None)
+            if bridge:
+                log.info("closing cached Devin bridge %s to cap agent processes", key)
+                bridge.close()
+
+    def _reset_bridge_session(self, cwd: Path) -> None:
+        key = str(cwd)
+        bridge = self._bridges.pop(key, None)
+        self._bridge_used.pop(key, None)
+        if bridge:
+            log.info("closing cached Devin bridge %s after invalid harvest output", key)
+            bridge.close()
+        self.state.drop_session_id(key)
+
     def _bridge(self, cwd: Path) -> AcpBridge:
         key = str(cwd)
         bridge = self._bridges.get(key)
         if bridge and bridge.alive:
+            self._bridge_used[key] = time.monotonic()
             return bridge
+        self._bridges.pop(key, None)
+        self._bridge_used.pop(key, None)
+        self._ensure_bridge_capacity()
         bridge = AcpBridge(key, permission_mode=self.permission_mode, model=self.model)
         cached = self.state.session_id(key)
         try:
@@ -673,6 +801,7 @@ class Watcher:
             bridge.new_session()
         self.state.set_session_id(key, bridge.session_id)
         self._bridges[key] = bridge
+        self._bridge_used[key] = time.monotonic()
         return bridge
 
     def poll_once(self) -> int:
@@ -701,6 +830,8 @@ class Watcher:
             if not self.state.dispatch_ready(dedupe_key):
                 log.info("backing off %s after dispatch failures", key)
                 continue
+            if self._rate_limit_active():
+                continue
             source = _clone_path(repo, self.repos_root, self.auto_clone)
             if not source:
                 log.warning("no local checkout for %s, skipping %s", repo, key)
@@ -717,9 +848,10 @@ class Watcher:
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
-                self.state.backoff_dispatch(dedupe_key)
+                if not self._note_rate_limit(e):
+                    self.state.backoff_dispatch(dedupe_key)
                 continue
-            problem = _published_head(cwd, branch, remote_head)
+            problem = _published_or_merged(cwd, branch, remote_head, repo, pr["number"])
             if problem:
                 log.error("%s dispatch not marked: %s", key, problem)
                 self.state.backoff_dispatch(dedupe_key)
@@ -778,6 +910,8 @@ class Watcher:
                         _queue_check_state(detail) or "NONE",
                     )
                 continue
+            if self._rate_limit_active():
+                continue
             source = _clone_path(repo, self.repos_root, self.auto_clone)
             if not source:
                 log.warning("merge queue has no local checkout for %s", repo)
@@ -823,9 +957,10 @@ class Watcher:
                 log.info("%s merge queue reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s merge queue dispatch failed: %s", key, e)
-                self.state.backoff_dispatch(queue_key)
+                if not self._note_rate_limit(e):
+                    self.state.backoff_dispatch(queue_key)
                 continue
-            problem = _published_head(cwd, branch, remote_head)
+            problem = _published_or_merged(cwd, branch, remote_head, repo, number)
             if problem:
                 log.error("%s merge queue not published: %s", key, problem)
                 self.state.backoff_dispatch(queue_key)
@@ -836,6 +971,7 @@ class Watcher:
 
     def _drop_bridge(self, cwd: str) -> None:
         bridge = self._bridges.pop(cwd, None)
+        self._bridge_used.pop(cwd, None)
         if bridge:
             bridge.close()
         self.state.drop_session_id(cwd)
@@ -957,9 +1093,17 @@ class Watcher:
                 log.info("dry-run harvest %s (activity=%d)", key, activity)
                 continue
             if not activity:
+                self.state.clear_backoff(key)
                 self.state.mark(key, pr["number"])
                 if not blocked:
                     newest = max(newest, merged_at)
+                continue
+            if self._rate_limit_active():
+                blocked = True
+                continue
+            if not self.state.dispatch_ready(key):
+                log.info("harvest backing off %s after dispatch failures", key)
+                blocked = True
                 continue
             if self.lessons_publisher:
                 try:
@@ -981,30 +1125,44 @@ class Watcher:
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
+                if not self._note_rate_limit(e):
+                    self.state.backoff_dispatch(key)
                 blocked = True
                 continue
             written = _harvest_result(reply)
             if written is None:
                 log.error("%s reply missing the harvest result contract; not marking handled", key)
+                self.state.backoff_dispatch(key)
                 blocked = True
                 continue
             if written > 0 and not _lessons_tree_dirty(cwd):
-                log.error(
-                    "%s claims %d lessons but the lessons tree is clean; not marking",
-                    key,
-                    written,
-                )
-                blocked = True
-                continue
+                has_writes_for_publisher = self.lessons_publisher and _worktree_dirty(cwd)
+                if not has_writes_for_publisher:
+                    if _pr_tag_present(cwd, repo, pr["number"]):
+                        log.info("%s already tagged in lessons; marking handled", key)
+                        written = 0
+                    else:
+                        log.error(
+                            "%s claims %d lessons but the lessons tree is clean; not marking",
+                            key,
+                            written,
+                        )
+                        self._reset_bridge_session(cwd)
+                        self.state.backoff_dispatch(key)
+                        blocked = True
+                        continue
             if written > 0 and self.lessons_publisher:
                 try:
                     if not self.lessons_publisher.commit_harvest(repo, pr["number"]):
                         raise RuntimeError("lessons changes did not produce a commit")
                 except Exception as e:
                     log.error("%s lessons commit failed: %s; not marking", key, e)
+                    self._reset_bridge_session(cwd)
+                    self.state.backoff_dispatch(key)
                     blocked = True
                     continue
                 committed = True
+            self.state.clear_backoff(key)
             self.state.mark(key, pr["number"])
             if not blocked:
                 newest = max(newest, merged_at)
@@ -1048,3 +1206,5 @@ class Watcher:
     def close(self) -> None:
         for bridge in self._bridges.values():
             bridge.close()
+        self._bridges.clear()
+        self._bridge_used.clear()

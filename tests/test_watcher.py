@@ -5,6 +5,7 @@ import pytest
 
 import review_watch.gh as gh
 import review_watch.watcher as watcher
+from devin_acp import AcpError
 from review_watch.state import State
 from review_watch.watcher import (
     _comment_text,
@@ -12,9 +13,11 @@ from review_watch.watcher import (
     _instruction,
     _prepare_pr_worktree,
     _published_head,
+    _published_or_merged,
     _queue_instruction,
     _queue_needs_agent,
     _queue_order,
+    _rate_limit_cooldown,
     _safe_branch,
     _unhandled_review,
 )
@@ -179,9 +182,10 @@ class _Bridge:
     alive = True
     session_id = "s1"
     prompts = []
+    closed = []
 
     def __init__(self, cwd, **kwargs):
-        pass
+        self.cwd = str(cwd)
 
     def new_session(self):
         return {}
@@ -196,7 +200,7 @@ class _Bridge:
         return self.reply
 
     def close(self):
-        pass
+        self.closed.append(self.cwd)
 
 
 def _open_pr(repo, number, head="feat/x"):
@@ -215,7 +219,11 @@ def _queue_detail(
     head="head-sha",
     draft=False,
     cross_repo=False,
+    contexts=None,
 ):
+    rollup = {"state": check_state}
+    if contexts is not None:
+        rollup["contexts"] = {"nodes": contexts}
     return {
         "state": "OPEN",
         "isDraft": draft,
@@ -226,7 +234,7 @@ def _queue_detail(
         "mergeStateStatus": merge_state,
         "reviewDecision": decision,
         "reviewThreads": {"nodes": threads or []},
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": check_state}}}]},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
     }
 
 
@@ -305,6 +313,15 @@ def test_safe_branch_rejects_shell_and_ref_ambiguity():
     assert not _safe_branch("feat@{x}")
 
 
+def test_clone_path_returns_repos_root_when_it_is_the_checkout(tmp_path):
+    root = tmp_path / "ws"
+    subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True)
+    _git(root, "remote", "add", "origin", "git@github.com:o/ws.git")
+
+    assert watcher._clone_path("o/ws", root, auto_clone=False) == root
+    assert watcher._clone_path("o/other", root, auto_clone=False) is None
+
+
 def test_prepare_pr_worktree_detaches_outside_user_checkout(tmp_path):
     source, remote_head = _pr_repo(tmp_path)
     original_branch = _git_out(source, "branch", "--show-current")
@@ -376,6 +393,59 @@ def test_failed_dispatch_backs_off_redispatch(tmp_path, monkeypatch):
     assert w.poll_once() == 1
     assert len(_Bridge.prompts) == 2
     assert "o/b#1@auto" not in w.state.data.get("backoff", {})
+
+
+def test_publish_verification_accepts_branch_deleted_by_merge(tmp_path, monkeypatch):
+    problem = "could not refresh the PR branch after dispatch"
+    monkeypatch.setattr(watcher, "_published_head", lambda *args: problem)
+    monkeypatch.setattr(gh, "pr_state", lambda repo, number: "MERGED")
+    assert _published_or_merged(tmp_path, "feat/x", "base", "o/b", 1) is None
+
+    monkeypatch.setattr(gh, "pr_state", lambda repo, number: "OPEN")
+    assert _published_or_merged(tmp_path, "feat/x", "base", "o/b", 1) == problem
+
+
+def test_rate_limit_cooldown_parses_reset_time():
+    error = AcpError(
+        "prompt: Reached free model rate limit. Your limit will reset in 49 seconds (at 13:01 UTC)."
+    )
+    assert _rate_limit_cooldown(error) == 54
+    assert _rate_limit_cooldown(AcpError("prompt: other failure")) is None
+
+
+def test_rate_limit_pauses_all_dispatches_without_per_pr_backoff(tmp_path, monkeypatch):
+    _Bridge.prompts = []
+    prs = [_open_pr("o/b", 1), _open_pr("o/c", 2)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+
+    def rate_limited(bridge, text):
+        bridge.prompts.append(text)
+        raise AcpError(
+            "prompt: Reached free model rate limit. "
+            "Your limit will reset in 49 seconds (at 13:01 UTC)."
+        )
+
+    monkeypatch.setattr(_Bridge, "prompt", rate_limited)
+
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
+    assert w._rate_limit_active()
+    assert not w.state.data.get("backoff")
+
+
+def test_bridge_cap_evicts_least_recently_used_without_forgetting_session(tmp_path, monkeypatch):
+    _Bridge.closed = []
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    w = watcher.Watcher("o", tmp_path, _state(tmp_path), max_bridges=1)
+
+    first = w._bridge(tmp_path / "one")
+    first_key = next(iter(w._bridges))
+    second = w._bridge(tmp_path / "two")
+
+    assert len(w._bridges) == 1
+    assert first.cwd in _Bridge.closed
+    assert second.cwd in w._bridges
+    assert w.state.session_id(first_key) == "s1"
 
 
 def test_retired_key_drops_backoff(tmp_path, monkeypatch):
@@ -584,6 +654,43 @@ def test_harvest_publisher_commits_and_publishes(tmp_path, monkeypatch):
     assert state.handled("harvest:o/r#9", 9)
 
 
+def test_harvest_out_of_scope_write_reaches_publisher_validation(tmp_path, monkeypatch):
+    import subprocess
+
+    _Bridge.prompts = []
+    _Bridge.reply = '```json\n{"lessons_written": 1, "notes": "x"}\n```'
+    state = _state(tmp_path)
+    state.set_harvest_since("2026-12-17T00:00:00Z")
+    repo = tmp_path / "agent-skills"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    (repo / "github-actions.md").write_text("misplaced lesson\n")
+    calls = []
+
+    class _Publisher:
+        def workspace(self):
+            return repo
+
+        def commit_harvest(self, repo_name, number):
+            calls.append(("commit", repo_name, number))
+            return False
+
+        def publish_pending(self, force=False):
+            return False
+
+    monkeypatch.setattr(watcher, "LessonsPublisher", lambda *a, **k: _Publisher())
+    monkeypatch.setattr(gh, "open_prs", lambda org: [])
+    monkeypatch.setattr(gh, "merged_prs", lambda org, since: [_merged_pr("o/r", 9)])
+    monkeypatch.setattr(gh, "pr_review_activity", lambda repo_name, n: 3)
+    monkeypatch.setattr(watcher, "AcpBridge", _Bridge)
+    w = watcher.Watcher("o", tmp_path, state)
+
+    assert w.poll_once() == 0
+    assert calls == [("commit", "o/r", 9)]
+    assert not state.handled("harvest:o/r#9", 9)
+    assert not state.dispatch_ready("harvest:o/r#9")
+
+
 def test_harvest_missing_contract_not_marked(tmp_path, monkeypatch):
     _Bridge.prompts = []
     _Bridge.reply = "I wrote things, honest"
@@ -597,6 +704,7 @@ def test_harvest_missing_contract_not_marked(tmp_path, monkeypatch):
     w = watcher.Watcher("o", tmp_path, state, publish_lessons=False)
     assert w.poll_once() == 0
     assert not state.handled("harvest:o/r#9", 9)
+    assert not state.dispatch_ready("harvest:o/r#9")
 
 
 def test_harvest_claimed_writes_clean_tree_not_marked(tmp_path, monkeypatch):
@@ -616,6 +724,11 @@ def test_harvest_claimed_writes_clean_tree_not_marked(tmp_path, monkeypatch):
     w = watcher.Watcher("o", tmp_path, state, publish_lessons=False)
     assert w.poll_once() == 0
     assert not state.handled("harvest:o/r#9", 9)
+    assert not state.dispatch_ready("harvest:o/r#9")
+    assert state.session_id(str(repo)) is None
+    assert str(repo) in _Bridge.closed
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
 
 
 def test_harvest_skips_pr_without_review_activity(tmp_path, monkeypatch):
@@ -631,7 +744,7 @@ def test_harvest_skips_pr_without_review_activity(tmp_path, monkeypatch):
     assert state.handled("harvest:o/r#9", 9)
 
 
-def test_harvest_failure_retries_next_poll(tmp_path, monkeypatch):
+def test_harvest_failure_backs_off(tmp_path, monkeypatch):
     _Bridge.prompts = []
     state = _state(tmp_path)
     state.set_harvest_since("2026-12-17T00:00:00Z")
@@ -642,6 +755,7 @@ def test_harvest_failure_retries_next_poll(tmp_path, monkeypatch):
 
     class _FailBridge(_Bridge):
         def prompt(self, text, *a, **k):
+            self.prompts.append(text)
             raise watcher.AcpError("down")
 
     monkeypatch.setattr(watcher, "AcpBridge", _FailBridge)
@@ -649,6 +763,9 @@ def test_harvest_failure_retries_next_poll(tmp_path, monkeypatch):
     assert w.poll_once() == 0
     assert not state.handled("harvest:o/r#9", 9)
     assert state.harvest_since() == "2026-12-17T00:00:00Z"
+    assert not state.dispatch_ready("harvest:o/r#9")
+    assert w.poll_once() == 0
+    assert len(_Bridge.prompts) == 1
 
 
 def test_harvest_failed_older_pr_does_not_advance_watermark(tmp_path, monkeypatch):
@@ -1065,6 +1182,22 @@ def test_queue_needs_agent_states():
     assert not _queue_needs_agent(_queue_detail(draft=True))
     assert not _queue_needs_agent(_queue_detail(cross_repo=True))
     assert not _queue_needs_agent(_queue_detail(threads=[{"isResolved": False}]))
+    cancelled = _queue_detail(
+        check_state="FAILURE",
+        contexts=[
+            {"__typename": "CheckRun", "conclusion": "CANCELLED"},
+            {"__typename": "CheckRun", "conclusion": "SKIPPED"},
+        ],
+    )
+    assert not _queue_needs_agent(cancelled)
+    failed = _queue_detail(
+        check_state="FAILURE",
+        contexts=[
+            {"__typename": "CheckRun", "conclusion": "CANCELLED"},
+            {"__typename": "StatusContext", "state": "FAILURE"},
+        ],
+    )
+    assert _queue_needs_agent(failed)
     closed = _queue_detail(merge_state="CONFLICTING")
     closed["state"] = "MERGED"
     assert not _queue_needs_agent(closed)

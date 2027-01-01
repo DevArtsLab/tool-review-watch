@@ -144,6 +144,17 @@ def main() -> int:
         )
         return 1
 
+    max_bridges_raw = os.getenv("REVIEW_WATCH_MAX_BRIDGES", "4")
+    try:
+        max_bridges = int(max_bridges_raw)
+    except ValueError:
+        max_bridges = 0
+    if max_bridges < 1:
+        logging.getLogger("review-watch").error(
+            "REVIEW_WATCH_MAX_BRIDGES must be a positive integer, got %r", max_bridges_raw
+        )
+        return 1
+
     state = State(DATA_DIR / "state.json")
     state.migrate(legacy_mode)
     refresh_hook_artifact(repos_root)
@@ -163,6 +174,7 @@ def main() -> int:
         sync_every=sync_every,
         publish_lessons=os.getenv("REVIEW_WATCH_PUBLISH_LESSONS", "1") != "0",
         lessons_branch=os.getenv("REVIEW_WATCH_LESSONS_BRANCH", "devin/review-lessons"),
+        max_bridges=max_bridges,
     )
     logging.getLogger("review-watch").info(
         "watching org=%s root=%s every %.0fs", org, repos_root, poll_s

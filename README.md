@@ -19,7 +19,11 @@ branch, resolves conflicts, fixes failing checks, and pushes the PR branch.
 Drafts, cross-repository PRs, `CHANGES_REQUESTED` reviews, and unresolved
 threads are left to the review loop; mergeable PRs are left to the repo's
 merge automation. Queue dispatches back off on failure, keyed to the remote
-head so a new push retries immediately.
+head so a new push retries immediately. Cancelled-only check rollups do not
+trigger agents. If repository automation merges and deletes the PR branch
+before verification, the merged state counts as publication success. A
+free-model rate limit pauses all agent dispatches until the reported reset
+instead of burning through the backlog or counting as a per-PR failure.
 
 ## Layout
 
@@ -68,6 +72,7 @@ else to the defaults below.
 | `DEVIN_MODEL`                  | Devin CLI config       | Shared model selected by the shared `models.env` store                                                      |
 | `REVIEW_WATCH_SYNC_LOCAL`      | `1`                    | `0` disables local sync: default-branch fast-forward and merging it into idle feature branches              |
 | `REVIEW_WATCH_SYNC_EVERY`      | `12`                   | Polls between local sync sweeps                                                                             |
+| `REVIEW_WATCH_MAX_BRIDGES`     | `4`                    | Maximum cached `devin acp` subprocesses; least-recently-used idle bridges close beyond this cap             |
 | `REVIEW_WATCH_HARVEST`         | `1`                    | Harvest generalizable review lessons from merged PRs                                                        |
 | `REVIEW_WATCH_LESSONS_REPO`    | `agent-skills`         | Repository whose lessons tree receives harvest output                                                       |
 | `REVIEW_WATCH_PUBLISH_LESSONS` | `1`                    | Commit, review, and push harvested lessons on the rolling branch                                            |
@@ -84,7 +89,10 @@ Harvest agents write only under `skills/devartslab-review-lessons/lessons/` in
 checkout. The publisher serializes those writes on `devin/review-lessons`,
 validates their path scope, commits each harvest batch, runs `review-fix`,
 and pushes only an attested head. Failed publication retries after fifteen
-minutes; existing PR automation creates, approves, merges, and sweeps the PR.
+minutes; failed or invalid harvest dispatches back off instead of retrying
+every poll, and invalid output closes the cached harvest session so retries do
+not inherit false completion claims. Existing PR automation creates, approves,
+merges, and sweeps the PR.
 When a squash merge removes the remote rolling branch, the publisher recreates
 its local branch from current main only after verifying the old branch adds no
 effective content.
