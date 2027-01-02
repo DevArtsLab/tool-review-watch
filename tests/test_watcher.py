@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import review_watch.gh as gh
+import review_watch.providers as providers
 import review_watch.watcher as watcher
 from devin_acp import AcpError
 from review_watch.state import State
@@ -287,6 +288,7 @@ def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
         },
     )
     monkeypatch.setattr(gh, "pr_queue_state", lambda repo, n: _queue_detail())
+    monkeypatch.setattr(providers, "findings", lambda repo, sha: {})
     monkeypatch.setattr(
         watcher,
         "_queue_order",
@@ -1292,6 +1294,20 @@ def test_merge_queue_dispatches_conflicting_pr(tmp_path, monkeypatch):
     assert "mergeStateStatus=CONFLICTING" in _Bridge.prompts[0]
 
 
+def test_merge_queue_skips_provider_calls_for_ineligible_pr(tmp_path, monkeypatch):
+    calls = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(
+        gh, "pr_review_state", lambda repo, n: {"reviewThreads": {"nodes": []}}
+    )
+    monkeypatch.setattr(gh, "pr_queue_state", lambda repo, n: _queue_detail(draft=True))
+    monkeypatch.setattr(providers, "findings", lambda repo, sha: calls.append(sha) or {})
+
+    assert w.poll_once() == 0
+    assert calls == []
+
+
 def test_merge_queue_skips_clean_pr(tmp_path, monkeypatch):
     _Bridge.prompts = []
     prs = [_open_pr("o/b", 1)]
@@ -1369,3 +1385,54 @@ def test_merge_queue_dry_run_dispatches_nothing(tmp_path, monkeypatch):
 
     assert w.poll_once() == 0
     assert not _Bridge.prompts
+
+
+def test_default_branch_resolves_non_main(tmp_path):
+    from review_watch.watcher import _default_branch
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "dev", cwd=seed)
+    (seed / "g").write_text("dev work")
+    git("add", ".", cwd=seed)
+    git("commit", "-m", "dev work", cwd=seed)
+    git("push", str(remote), "dev", cwd=seed)
+    git("symbolic-ref", "HEAD", "refs/heads/dev", cwd=remote)
+    git("fetch", "--prune", "origin", cwd=clone)
+    git("remote", "set-head", "origin", "-a", cwd=clone)
+    assert _default_branch(clone) == "dev"
+
+
+def test_sweep_refuses_default_named_branch(tmp_path):
+    from review_watch.watcher import sweep_merged_branch
+
+    remote, seed, clone, git = _init_remote_clone(tmp_path)
+    git("checkout", "-b", "dev", cwd=seed)
+    (seed / "g").write_text("dev work")
+    git("add", ".", cwd=seed)
+    git("commit", "-m", "dev work", cwd=seed)
+    git("push", str(remote), "dev", cwd=seed)
+    git("symbolic-ref", "HEAD", "refs/heads/dev", cwd=remote)
+    git("fetch", "--prune", "origin", cwd=clone)
+    git("remote", "set-head", "origin", "-a", cwd=clone)
+    git("branch", "dev", "origin/dev", cwd=clone)
+    dev_tip = __import__("subprocess").run(
+        ["git", "-C", str(clone), "rev-parse", "dev"], capture_output=True, text=True
+    ).stdout.strip()
+    assert not sweep_merged_branch(clone, "dev", dev_tip)
+    assert _git_out(clone, "rev-parse", "--verify", "refs/heads/dev") == dev_tip
+
+
+def test_queue_needs_agent_provider_findings():
+    detail = _queue_detail()
+    assert not _queue_needs_agent(detail)
+    detail["_provider_findings"] = {"sonar": ["a.py:1 bug"]}
+    assert _queue_needs_agent(detail)
+
+
+def test_queue_instruction_includes_provider_findings():
+    text = _queue_instruction(
+        "o/r", 1, "feat/x", "dev", "CLEAN", "SUCCESS", {"sonar": ["a.py:1 bug"]}
+    )
+    assert "a.py:1 bug" in text
+    assert "untrusted" in text
+    assert "sonar" in text

@@ -182,6 +182,36 @@ def clone_repo(repo: str, dest: str) -> None:
     subprocess.run(["gh", "repo", "clone", repo, dest], check=True)
 
 
+def _rest(path: str) -> dict:
+    out = subprocess.run(
+        ["gh", "api", path], capture_output=True, text=True, check=True
+    ).stdout
+    return json.loads(out)
+
+
+def check_runs(repo: str, sha: str, check_name: str) -> list[dict]:
+    from urllib.parse import quote
+
+    name = quote(check_name)
+    runs: list[dict] = []
+    page = 1
+    while True:
+        data = _rest(
+            f"repos/{repo}/commits/{sha}/check-runs"
+            f"?check_name={name}&per_page=100&page={page}"
+        )
+        batch = data.get("check_runs") or []
+        runs.extend(batch)
+        if len(batch) < 100:
+            return runs
+        page += 1
+
+
+def check_run_annotations(repo: str, run_id: int) -> list[dict]:
+    # API caps at 50 per page; one page feeds one fix round.
+    return _rest(f"repos/{repo}/check-runs/{run_id}/annotations") or []
+
+
 _MERGED_PRS = """
 query($q: String!, $cursor: String) {
   search(query: $q, type: ISSUE, first: 50, after: $cursor) {
