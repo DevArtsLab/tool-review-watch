@@ -122,6 +122,19 @@ uv run review-fix --dry-run       # inspect without starting sessions
 `REVIEW_FIX_MODEL`, then shared `DEVIN_MODEL`). All selected models are
 validated against the account's free tier before a session starts.
 
+`--merge-roles` (env: `REVIEW_FIX_MERGE_ROLES=1`) runs one session per round
+that reviews then fixes its own findings; the next round's fresh session
+re-verifies independently. Default keeps separate readonly reviewer and fixer
+sessions per round.
+
+Every spawned session writes one row to the shared ai-costs ledger
+(`$AI_COSTS_DB`, default `~/Library/Application Support/<lab>/ai-costs.sqlite`,
+contract in `foundation/reference/ai-cost-telemetry-contract.md`): features
+`review-fix:review`, `review-fix:fix`, `review-fix:escalation`, and watcher
+dispatches `watch:pr-fix`, `watch:merge-queue`, `watch:harvest`. Prompts carry
+a compiled conventions brief (`review_watch/brief.py`) so sessions do not
+re-read the rules and skill index themselves.
+
 The attestation lives in `.git/review-fix/` (never committed), binds the exact
 commit and default-branch commit, and expires the moment either moves.
 

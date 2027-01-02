@@ -19,7 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from devin_acp import AcpBridge, AcpError
-from review_watch import fenced_json_blocks
+from review_watch import fenced_json_blocks, telemetry
+from review_watch.brief import build_brief
 from review_watch.pushscan import load_scan_config, scan_diff, summarize
 
 log = logging.getLogger("review-fix")
@@ -374,12 +375,28 @@ def parse_verdict(text: str) -> dict:
     return {"verdict": data["verdict"], "findings": cleaned[:MAX_FINDINGS]}
 
 
-def review_prompt(state: GitState, payload: str) -> str:
+def _conventions_preamble(brief: str) -> str:
+    if brief:
+        return (
+            "Conventions and the installed skill index are compiled for you below; "
+            "apply them as if you had read the source files. Never flag behavior they "
+            "explicitly endorse, and do flag violations of them even when the code "
+            "would look fine by generic standards.\n\n<conventions>\n"
+            + brief
+            + "\n</conventions>"
+        )
+    return (
+        "Before judging anything: read AGENTS.md and any repo rules, and check which "
+        "skills in the skills directories apply to this change. Review against those "
+        "conventions; never flag behavior the repo's own rules or skills explicitly "
+        "endorse, and do flag violations of them even when the code would look fine "
+        "by generic standards."
+    )
+
+
+def review_prompt(state: GitState, payload: str, brief: str = "") -> str:
     parts = [
-        "Before judging anything: read AGENTS.md and any repo rules, and check which skills "
-        "in the skills directories apply to this change. Review against those conventions; "
-        "never flag behavior the repo's own rules or skills explicitly endorse, and do flag "
-        "violations of them even when the code would look fine by generic standards.",
+        _conventions_preamble(brief),
         f"Review the pending changes on branch {state.branch} in this repository.",
         f"The diff is everything versus {state.default_ref}"
         + (" plus uncommitted working-tree changes" if state.dirty else "")
@@ -419,14 +436,17 @@ def review_prompt(state: GitState, payload: str) -> str:
     return "\n".join(parts)
 
 
-def fix_prompt(findings: list[dict], round_no: int) -> str:
+def fix_prompt(findings: list[dict], round_no: int, brief: str = "") -> str:
     listing = json.dumps(findings, indent=2)
+    preamble = _conventions_preamble(brief) if brief else (
+        "Before editing: read AGENTS.md and any repo rules, then check which skills in "
+        "the skills directories are relevant to each fix and follow them."
+    )
     return f"""\
 Fix every finding below in this repository. Round {round_no} of an automated review-fix loop.
 
-Before editing: read AGENTS.md and any repo rules, then check which skills in the skills
-directories are relevant to each fix and follow them. Keep changes minimal and scoped to the
-findings; no drive-by refactors.
+{preamble}
+Keep changes minimal and scoped to the findings; no drive-by refactors.
 
 Rules:
 - additive commits only: never amend, rebase, reset, or push
@@ -448,11 +468,15 @@ End your reply with exactly one fenced json block, no text after it:
 ```"""
 
 
-def escalation_prompt(state: GitState, run_dir: Path, findings: list[dict], rounds: int) -> str:
+def escalation_prompt(
+    state: GitState, run_dir: Path, findings: list[dict], rounds: int, brief: str = ""
+) -> str:
     listing = json.dumps(findings, indent=2)
+    preamble = ("\n" + _conventions_preamble(brief) + "\n") if brief else ""
     return f"""\
 A review-fix loop ran {rounds} rounds on branch {state.branch} and did not
 converge; {len(findings)} finding(s) remain.
+{preamble}
 
 You get the context earlier fix sessions lacked: the run directory
 {run_dir} holds every review reply (round-*-review.md) and fix reply
@@ -609,6 +633,7 @@ def run_gate(
     bridge_factory=None,
     model: str | None = None,
     escalate: bool = True,
+    merge_roles: bool = False,
 ) -> int:
     state = inspect_repo(repo)
     refresh_hook_artifact(state.repo)
@@ -665,6 +690,16 @@ def run_gate(
         threading.Thread(target=_unhide_background, args=(sid,), daemon=True).start()
         return bridge
 
+    def _record(bridge, feature: str, t0: float, error: str | None = None) -> None:
+        telemetry.record_call(
+            feature=feature,
+            customer=getattr(bridge, "session_id", None),
+            model=getattr(bridge, "model", "") or "",
+            latency_ms=int((time.time() - t0) * 1000),
+            status="error" if error else "ok",
+            error=error,
+        )
+
     # One bonus round after max_rounds: a context-rich session fixes with the
     # whole run transcript, then the reviewer re-checks once.
     total_rounds = max_rounds + (1 if escalate else 0)
@@ -672,19 +707,35 @@ def run_gate(
     try:
         for round_no in range(1, total_rounds + 1):
             rounds = round_no
+            brief = build_brief(state.repo, _workspace_root(state.repo))
             log.info("round %d/%d: reviewing", round_no, total_rounds)
-            if reviewer is None or not getattr(reviewer, "alive", True):
-                if reviewer is not None:
-                    reviewer.close()
+            if merge_roles:
+                # One session per round reviews then fixes what it flagged;
+                # the next round's fresh session stays independent.
+                if fixer is not None:
+                    fixer.close()
                 try:
-                    reviewer = _spawn(
-                        "review", permission_mode="readonly", agent_type="review"
-                    )
+                    fixer = _spawn("fix", permission_mode="auto")
                 except AcpError as e:
                     raise GateError(f"review session failed to start: {e}") from None
+                rev = fixer
+            else:
+                if reviewer is None or not getattr(reviewer, "alive", True):
+                    if reviewer is not None:
+                        reviewer.close()
+                    try:
+                        reviewer = _spawn(
+                            "review", permission_mode="readonly", agent_type="review"
+                        )
+                    except AcpError as e:
+                        raise GateError(f"review session failed to start: {e}") from None
+                rev = reviewer
             try:
-                reply = reviewer.prompt(review_prompt(state, payload), timeout=1800)
+                t0 = time.time()
+                reply = rev.prompt(review_prompt(state, payload, brief), timeout=1800)
+                _record(rev, "review-fix:review", t0)
             except AcpError as e:
+                _record(rev, "review-fix:review", t0, str(e))
                 raise GateError(f"review session failed: {e}") from None
             (run_dir / f"round-{round_no}-review.md").write_text(reply)
             result = parse_verdict(reply)
@@ -698,7 +749,11 @@ def run_gate(
 
             escalating = escalate and round_no == max_rounds
             log.info("round %d: fixing%s", round_no, " (escalation)" if escalating else "")
-            if fixer is None or not getattr(fixer, "alive", True) or escalating:
+            if (
+                fixer is None
+                or not getattr(fixer, "alive", True)
+                or (escalating and not merge_roles)
+            ):
                 if fixer is not None:
                     fixer.close()
                 try:
@@ -706,16 +761,20 @@ def run_gate(
                 except AcpError as e:
                     raise GateError(f"fix session failed to start: {e}") from None
             try:
+                t0 = time.time()
+                feature = "review-fix:escalation" if escalating else "review-fix:fix"
                 if escalating:
                     fix_reply = fixer.prompt(
-                        escalation_prompt(state, run_dir, findings, round_no),
+                        escalation_prompt(state, run_dir, findings, round_no, brief),
                         timeout=2400,
                     )
                 else:
                     fix_reply = fixer.prompt(
-                        fix_prompt(findings, round_no), timeout=2400
+                        fix_prompt(findings, round_no, brief), timeout=2400
                     )
+                _record(fixer, feature, t0)
             except AcpError as e:
+                _record(fixer, feature, t0, str(e))
                 raise GateError(f"fix session failed: {e}") from None
             label = "escalation" if escalating else f"round-{round_no}"
             (run_dir / f"{label}-fix.md").write_text(fix_reply)
