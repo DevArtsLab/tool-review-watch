@@ -676,7 +676,6 @@ def run_gate(
     started = time.time()
     reviewer = None
     fixer = None
-    brief = build_brief(state.repo, _workspace_root(state.repo))
 
     def _spawn(kind: str, **kw):
         bridge = factory(state.repo, model=model, **kw)
@@ -708,6 +707,7 @@ def run_gate(
     try:
         for round_no in range(1, total_rounds + 1):
             rounds = round_no
+            brief = build_brief(state.repo, _workspace_root(state.repo))
             log.info("round %d/%d: reviewing", round_no, total_rounds)
             if merge_roles:
                 # One session per round reviews then fixes what it flagged;

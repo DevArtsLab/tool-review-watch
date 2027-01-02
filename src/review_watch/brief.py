@@ -57,8 +57,6 @@ def _skill_index(repo: Path, workspace: Path | None) -> list[tuple[str, str]]:
         if not d.is_dir():
             continue
         for child in sorted(d.iterdir()):
-            if child.name in seen:
-                continue
             skill_md = child / "SKILL.md"
             if not skill_md.is_file():
                 continue
@@ -75,7 +73,7 @@ def _skill_index(repo: Path, workspace: Path | None) -> list[tuple[str, str]]:
                     name = line.split(":", 1)[1].strip() or name
                 if line.startswith("description:"):
                     desc = line.split(":", 1)[1].strip()
-            if desc:
+            if desc and name not in seen:
                 seen[name] = desc[:300]
     return sorted(seen.items())
 
