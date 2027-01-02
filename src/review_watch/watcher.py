@@ -514,7 +514,8 @@ def _queue_actionable_check_failure(detail: dict) -> bool:
     return False
 
 
-def _queue_needs_agent(detail: dict) -> bool:
+def _queue_eligible(detail: dict) -> bool:
+    """Cheap local disqualifiers checked before provider API calls."""
     if detail.get("state") != "OPEN" or detail.get("isDraft"):
         return False
     if detail.get("isCrossRepository"):
@@ -522,7 +523,11 @@ def _queue_needs_agent(detail: dict) -> bool:
     if detail.get("reviewDecision") == "CHANGES_REQUESTED":
         return False
     threads = detail.get("reviewThreads") or {}
-    if any(not t.get("isResolved", True) for t in threads.get("nodes", [])):
+    return all(t.get("isResolved", True) for t in threads.get("nodes", []))
+
+
+def _queue_needs_agent(detail: dict) -> bool:
+    if not _queue_eligible(detail):
         return False
     if detail.get("_provider_findings"):
         return True
@@ -1000,7 +1005,7 @@ class Watcher:
                         "merge queue state failed for %s#%s: %s", repo, number, e
                     )
                     continue
-                if detail:
+                if detail and _queue_eligible(detail):
                     detail["_provider_findings"] = providers.findings(
                         repo, detail.get("headRefOid") or ""
                     )

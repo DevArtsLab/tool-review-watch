@@ -192,17 +192,24 @@ def _rest(path: str) -> dict:
 def check_runs(repo: str, sha: str, check_name: str) -> list[dict]:
     from urllib.parse import quote
 
-    path = f"repos/{repo}/commits/{sha}/check-runs?check_name={quote(check_name)}"
-    return _rest(path).get("check_runs") or []
+    name = quote(check_name)
+    runs: list[dict] = []
+    page = 1
+    while True:
+        data = _rest(
+            f"repos/{repo}/commits/{sha}/check-runs"
+            f"?check_name={name}&per_page=100&page={page}"
+        )
+        batch = data.get("check_runs") or []
+        runs.extend(batch)
+        if len(batch) < 100:
+            return runs
+        page += 1
 
 
 def check_run_annotations(repo: str, run_id: int) -> list[dict]:
     # API caps at 50 per page; one page feeds one fix round.
     return _rest(f"repos/{repo}/check-runs/{run_id}/annotations") or []
-
-
-def default_branch(repo: str) -> str:
-    return _rest(f"repos/{repo}").get("default_branch") or ""
 
 
 _MERGED_PRS = """

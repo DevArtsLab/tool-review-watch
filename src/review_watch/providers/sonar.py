@@ -5,6 +5,11 @@ from .. import gh
 NAME = "sonar"
 CHECK_NAME = "SonarCloud Code Analysis"
 _MAX_FINDINGS = 50
+_MAX_MESSAGE = 300
+
+
+def _message(annotation: dict) -> str:
+    return " ".join(str(annotation.get("message") or "").split())[:_MAX_MESSAGE]
 
 
 def findings(repo: str, head_sha: str) -> list[str]:
@@ -18,6 +23,6 @@ def findings(repo: str, head_sha: str) -> list[str]:
         return []
     annotations = gh.check_run_annotations(repo, run["id"])
     return [
-        f"{a.get('path')}:{a.get('start_line')} {(a.get('message') or '').strip()}"
+        f"{a.get('path')}:{a.get('start_line')} {_message(a)}"
         for a in annotations[:_MAX_FINDINGS]
     ]

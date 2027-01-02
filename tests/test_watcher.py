@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import review_watch.gh as gh
+import review_watch.providers as providers
 import review_watch.watcher as watcher
 from devin_acp import AcpError
 from review_watch.state import State
@@ -287,6 +288,7 @@ def _fake_watcher(tmp_path, monkeypatch, mode, prs=None, org="org"):
         },
     )
     monkeypatch.setattr(gh, "pr_queue_state", lambda repo, n: _queue_detail())
+    monkeypatch.setattr(providers, "findings", lambda repo, sha: {})
     monkeypatch.setattr(
         watcher,
         "_queue_order",
@@ -1290,6 +1292,20 @@ def test_merge_queue_dispatches_conflicting_pr(tmp_path, monkeypatch):
     assert w.poll_once() == 1
     assert len(_Bridge.prompts) == 1
     assert "mergeStateStatus=CONFLICTING" in _Bridge.prompts[0]
+
+
+def test_merge_queue_skips_provider_calls_for_ineligible_pr(tmp_path, monkeypatch):
+    calls = []
+    prs = [_open_pr("o/b", 1)]
+    w = _fake_watcher(tmp_path, monkeypatch, "auto", prs, org="o")
+    monkeypatch.setattr(
+        gh, "pr_review_state", lambda repo, n: {"reviewThreads": {"nodes": []}}
+    )
+    monkeypatch.setattr(gh, "pr_queue_state", lambda repo, n: _queue_detail(draft=True))
+    monkeypatch.setattr(providers, "findings", lambda repo, sha: calls.append(sha) or {})
+
+    assert w.poll_once() == 0
+    assert calls == []
 
 
 def test_merge_queue_skips_clean_pr(tmp_path, monkeypatch):

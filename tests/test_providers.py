@@ -23,6 +23,25 @@ def test_sonar_findings_from_annotations(monkeypatch):
     assert sonar.findings("o/r", "sha") == ["a.py:7 fix this bug", "b.py:2 smell"]
 
 
+def test_sonar_message_bounded_and_single_line(monkeypatch):
+    monkeypatch.setattr(
+        gh,
+        "check_runs",
+        lambda repo, sha, name: [
+            {"id": 1, "completed_at": "t", "output": {"annotations_count": 1}}
+        ],
+    )
+    monkeypatch.setattr(
+        gh,
+        "check_run_annotations",
+        lambda repo, run_id: [
+            {"path": "a.py", "start_line": 1, "message": "x\n" + "y" * 400}
+        ],
+    )
+    (finding,) = sonar.findings("o/r", "sha")
+    assert finding == "a.py:1 x " + "y" * 298
+
+
 def test_sonar_no_check_run(monkeypatch):
     monkeypatch.setattr(gh, "check_runs", lambda repo, sha, name: [])
     assert sonar.findings("o/r", "sha") == []
