@@ -14,7 +14,7 @@ from pathlib import Path
 
 from devin_acp import AcpBridge, AcpError
 
-from . import fenced_json_blocks, gh, providers
+from . import fenced_json_blocks, gh, providers, telemetry
 from .lessons import DEFAULT_BRANCH, LESSONS_DIR, LessonsPublisher, branch_adds_nothing
 from .state import State
 
@@ -912,6 +912,29 @@ class Watcher:
         self._bridge_used[key] = time.monotonic()
         return bridge
 
+    def _dispatch(self, cwd: Path, instruction: str, feature: str) -> str:
+        bridge = self._bridge(cwd)
+        t0 = time.time()
+        try:
+            reply = bridge.prompt(instruction)
+        except AcpError as e:
+            telemetry.record_call(
+                feature=feature,
+                customer=bridge.session_id,
+                model=getattr(bridge, "model", "") or "",
+                latency_ms=int((time.time() - t0) * 1000),
+                status="error",
+                error=str(e),
+            )
+            raise
+        telemetry.record_call(
+            feature=feature,
+            customer=bridge.session_id,
+            model=getattr(bridge, "model", "") or "",
+            latency_ms=int((time.time() - t0) * 1000),
+        )
+        return reply
+
     def poll_once(self) -> int:
         dispatched = 0
         active: set[str] = set()
@@ -954,7 +977,7 @@ class Watcher:
             cwd, remote_head = prepared
             log.info("dispatching %s (%d comments)", key, len(comments))
             try:
-                reply = self._bridge(cwd).prompt(instruction)
+                reply = self._dispatch(cwd, instruction, "watch:pr-fix")
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)
@@ -1077,7 +1100,7 @@ class Watcher:
             )
             log.info("dispatching merge queue %s state=%s checks=%s", key, merge_state, check_state)
             try:
-                reply = self._bridge(cwd).prompt(instruction)
+                reply = self._dispatch(cwd, instruction, "watch:merge-queue")
                 log.info("%s merge queue reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s merge queue dispatch failed: %s", key, e)
@@ -1245,7 +1268,7 @@ class Watcher:
             instruction = _harvest_instruction(repo, pr["number"], pr["title"], pr["url"])
             log.info("dispatching harvest %s", key)
             try:
-                reply = self._bridge(cwd).prompt(instruction)
+                reply = self._dispatch(cwd, instruction, "watch:harvest")
                 log.info("%s reply: %.200s", key, reply)
             except AcpError as e:
                 log.error("%s dispatch failed: %s", key, e)

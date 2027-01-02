@@ -29,6 +29,12 @@ def main() -> int:
         help="disable the context-rich escalation round after --max-rounds",
     )
     parser.add_argument(
+        "--merge-roles",
+        action="store_true",
+        default=os.getenv("REVIEW_FIX_MERGE_ROLES") == "1",
+        help="one session per round reviews then fixes; next round re-verifies",
+    )
+    parser.add_argument(
         "--model",
         default=os.getenv("REVIEW_FIX_MODEL") or os.getenv("DEVIN_MODEL"),
         help="model for review and fix sessions (env: REVIEW_FIX_MODEL or DEVIN_MODEL)",
@@ -47,6 +53,7 @@ def main() -> int:
             dry_run=args.dry_run,
             model=args.model,
             escalate=not args.no_escalate,
+            merge_roles=args.merge_roles,
         )
     except GateError as e:
         print(f"review-fix: {e}", file=sys.stderr)
